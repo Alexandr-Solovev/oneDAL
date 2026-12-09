@@ -342,8 +342,9 @@ Status compute_estimates(NumericTable * dataTable, Result * result)
                 return;
             }
             /* loop invariants */
-            algorithmFPType n1_p_n2        = n_current + _td->nvectors;
-            algorithmFPType n1_m_n2        = n_current * _td->nvectors;
+            algorithmFPType n1_p_n2 = n_current + _td->nvectors;
+            algorithmFPType n1_m_n2 = n_current * _td->nvectors;
+            /* 0 on the first merge, where a select keeps a huge delta from giving inf * 0 */
             algorithmFPType delta_scale    = n1_m_n2 / n1_p_n2;
             algorithmFPType mean_scale     = algorithmFPType(1.0) / (n1_p_n2);
             algorithmFPType variance_scale = algorithmFPType(1.0) / (n1_p_n2 - algorithmFPType(1.0));
@@ -383,7 +384,8 @@ Status compute_estimates(NumericTable * dataTable, Result * result)
                         if (_td->keepSums) _sum2[j] += _td->sum2[j];
 #endif
 #if defined _SUM2C_ENABLE_ || defined _VARC_ENABLE_ || defined _STDEV_ENABLE_ || defined _VART_ENABLE_
-                        _sum2c[j] = (_td->varc[j] + _varc[j] * (n_current - 1) + delta * delta * delta_scale); /* merging _sum2c */
+                        _sum2c[j] = (_td->varc[j] + _varc[j] * (n_current - 1)
+                                     + (delta_scale > 0 ? delta * delta * delta_scale : algorithmFPType(0))); /* merging _sum2c */
 #endif
 #if defined _VARC_ENABLE_ || defined _STDEV_ENABLE_ || defined _VART_ENABLE_
                         _varc[j] = _sum2c[j] * variance_scale; /* merging variances */
@@ -418,7 +420,8 @@ Status compute_estimates(NumericTable * dataTable, Result * result)
                     if (_td->keepSums) _sum2[j] += _td->sum2[j];
 #endif
 #if defined _SUM2C_ENABLE_ || defined _VARC_ENABLE_ || defined _STDEV_ENABLE_ || defined _VART_ENABLE_
-                    _sum2c[j] = (_td->varc[j] + _varc[j] * (n_current - 1) + delta * delta * delta_scale); /* merging _sum2c */
+                    _sum2c[j] = (_td->varc[j] + _varc[j] * (n_current - 1)
+                                 + (delta_scale > 0 ? delta * delta * delta_scale : algorithmFPType(0))); /* merging _sum2c */
 #endif
 #if defined _VARC_ENABLE_ || defined _STDEV_ENABLE_ || defined _VART_ENABLE_
                     _varc[j] = _sum2c[j] * variance_scale; /* merging variances */

@@ -95,6 +95,7 @@ constexpr size_t columnsPerTask = 256;
 /// @param[in]  nFeatures  Number of columns
 /// @param[in]  nnz        Number of stored values
 /// @return     Number of rows per chunk
+template <CpuType cpu>
 inline size_t rowsPerChunk(size_t nRows, size_t nFeatures, size_t nnz)
 {
     // A chunk initializes and merges slotsPerColumn values per column: 64 stored values per
@@ -124,6 +125,7 @@ inline size_t rowsPerChunk(size_t nRows, size_t nFeatures, size_t nnz)
 /// @param[in]  nChunks    Number of row chunks
 /// @param[in]  nThreads   Number of threads
 /// @return     Number of column blocks; 1 when the chunks are not split
+template <CpuType cpu>
 inline size_t columnBlocks(size_t nRows, size_t nFeatures, size_t nnz, size_t nChunks, size_t nThreads)
 {
     // A tile pays for the pass over the indices that finds its ranges from a few thousand values.
@@ -140,6 +142,7 @@ inline size_t columnBlocks(size_t nRows, size_t nFeatures, size_t nnz, size_t nC
 }
 
 /// Merges the moments (cB, meanB, m2B) into (cA, meanA, m2A), Chan et al.; either side may be empty.
+template <CpuType cpu>
 inline void mergeMoments(double & cA, double & meanA, double & m2A, double cB, double meanB, double m2B)
 {
     const double c     = cA + cB;

@@ -33,6 +33,7 @@
 
 /// Welford's update of one column's running moments with the observation `x`. The count is
 /// always kept: it gives the number of implicit zeros of the column.
+template <CpuType cpu>
 inline void addObservation(double * const col, const double x)
 {
     const double c = col[slotCount] + 1.0;
@@ -51,6 +52,7 @@ inline void addObservation(double * const col, const double x)
 }
 
 /// Starts the running moments of the columns [jBegin, jEnd) of a chunk.
+template <CpuType cpu>
 inline void initColumns(double * const a, const size_t jBegin, const size_t jEnd)
 {
     PRAGMA_OMP_SIMD
@@ -106,7 +108,7 @@ Status accumulateRows(double * const a, const algorithmFPType * const values, co
                 {
                     x += values[k];
                 }
-                addObservation(a + (j - 1) * slotsPerColumn, x);
+                addObservation<cpu>(a + (j - 1) * slotsPerColumn, x);
             }
             continue;
         }
@@ -127,7 +129,7 @@ Status accumulateRows(double * const a, const algorithmFPType * const values, co
         {
             const size_t j = cols[k] - 1;
             if (seenRow[j] != r) continue;
-            addObservation(a + j * slotsPerColumn, pending[j]);
+            addObservation<cpu>(a + j * slotsPerColumn, pending[j]);
             seenRow[j] = noRow;
         }
     }
@@ -144,7 +146,7 @@ Status accumulateRows(double * const a, const algorithmFPType * const values, co
 /// @param[in]     begins  First stored value of the block in each row, from the chunk start
 /// @param[in]     ends    Stored value past the last one of the block in each row
 /// @param[in]     rows    Number of rows in the chunk
-template <typename algorithmFPType>
+template <typename algorithmFPType, CpuType cpu>
 void accumulateTile(double * const a, const algorithmFPType * const values, const size_t * const cols, const uint32_t * const begins,
                     const uint32_t * const ends, const size_t rows)
 {
@@ -159,7 +161,7 @@ void accumulateTile(double * const a, const algorithmFPType * const values, cons
             {
                 x += values[k];
             }
-            addObservation(a + (j - 1) * slotsPerColumn, x);
+            addObservation<cpu>(a + (j - 1) * slotsPerColumn, x);
         }
     }
 }
@@ -183,21 +185,39 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
     if (nRows == 0) return st;
 
     const size_t nnzTotal  = table.getDataSize();
-    const size_t chunkRows = rowsPerChunk(nRows, nFeatures, nnzTotal);
+    const size_t chunkRows = rowsPerChunk<cpu>(nRows, nFeatures, nnzTotal);
     const size_t nChunks   = (nRows + chunkRows - 1) / chunkRows;
-    const size_t nBlocks   = tiled ? columnBlocks(nRows, nFeatures, nnzTotal, nChunks, threader_get_threads_number()) : 1;
+    size_t nBlocks         = tiled ? columnBlocks<cpu>(nRows, nFeatures, nnzTotal, nChunks, threader_get_threads_number()) : 1;
     DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, nFeatures, slotsPerColumn);
     const size_t stride = nFeatures * slotsPerColumn;
     DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, nChunks, stride);
     TArrayScalable<double, cpu> acc(nChunks * stride);
     DAAL_CHECK_MALLOC(acc.get());
 
+    /* Bounds of each block in each row; without them the chunks go by rows */
+    TArrayScalable<uint32_t, cpu> bounds;
+    TArray<int, cpu> pieceUnsorted;
+    TArray<int, cpu> unsorted;
+    if (nBlocks > 1 && nRows <= MaxVal<size_t>::get() / (nBlocks + 1))
+    {
+        bounds.reset(nRows * (nBlocks + 1));
+        pieceUnsorted.reset(nChunks * nBlocks);
+        unsorted.reset(nChunks);
+    }
+    if (!bounds.get() || !pieceUnsorted.get() || !unsorted.get())
+    {
+        bounds.reset();
+        pieceUnsorted.reset();
+        unsorted.reset();
+        nBlocks = 1;
+    }
+
     SafeStatus safeStat;
     if (nBlocks == 1)
     {
         daal::threader_for(nChunks, 1, [&](size_t iChunk) {
             double * const a = acc.get() + iChunk * stride;
-            initColumns(a, 0, nFeatures);
+            initColumns<cpu>(a, 0, nFeatures);
             const size_t start = iChunk * chunkRows;
             const size_t rows  = (start + chunkRows > nRows) ? nRows - start : chunkRows;
             ReadRowsCSR<algorithmFPType, cpu> block(&table, start, rows);
@@ -224,16 +244,11 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
         });
         DAAL_CHECK_SAFE_STATUS();
 
-        /* Bounds of each block in each row, block by block, so that a tile reads two sequential arrays */
+        /* The bounds are stored block by block, so that a tile reads two sequential arrays */
         const size_t blockWidth     = (nFeatures + nBlocks - 1) / nBlocks;
         const size_t piecesPerChunk = nBlocks;
         const size_t pieceRows      = (chunkRows + piecesPerChunk - 1) / piecesPerChunk;
         const size_t nPieces        = nChunks * piecesPerChunk;
-        DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, nRows, nBlocks + 1);
-        TArrayScalable<uint32_t, cpu> bounds(nRows * (nBlocks + 1));
-        TArray<int, cpu> pieceUnsorted(nPieces);
-        TArray<int, cpu> unsorted(nChunks);
-        DAAL_CHECK_MALLOC(bounds.get() && pieceUnsorted.get() && unsorted.get());
         daal::threader_for(nPieces, 1, [&](size_t iPiece) {
             const size_t iChunk       = iPiece / piecesPerChunk;
             const size_t start        = iChunk * chunkRows;
@@ -281,15 +296,15 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
             const size_t start  = iChunk * chunkRows;
             const size_t rows   = (iChunk + 1 == nChunks) ? nRows - start : chunkRows;
             double * const a    = acc.get() + iChunk * stride;
-            if (jBegin < jEnd) initColumns(a, jBegin, jEnd);
+            if (jBegin < jEnd) initColumns<cpu>(a, jBegin, jEnd);
             const uint32_t * const begins = bounds.get() + iBlock * nRows + start;
-            accumulateTile(a, blocks[iChunk].values(), blocks[iChunk].cols(), begins, begins + nRows, rows);
+            accumulateTile<algorithmFPType, cpu>(a, blocks[iChunk].values(), blocks[iChunk].cols(), begins, begins + nRows, rows);
         });
         daal::threader_for(nChunks, 1, [&](size_t iChunk) {
             if (!unsorted[iChunk]) return;
             const size_t rows = (iChunk + 1 == nChunks) ? nRows - iChunk * chunkRows : chunkRows;
             double * const a  = acc.get() + iChunk * stride;
-            initColumns(a, 0, nFeatures);
+            initColumns<cpu>(a, 0, nFeatures);
             safeStat |=
                 accumulateRows<algorithmFPType, cpu>(a, blocks[iChunk].values(), blocks[iChunk].cols(), blocks[iChunk].rows(), rows, nFeatures);
         });
@@ -338,7 +353,7 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
             {
                 const double * const col = chunk + t * slotsPerColumn;
 #ifdef _CSR_CENTERED_ENABLE_
-                mergeMoments(c[t], m[t], m2[t], col[slotCount], col[slotMean], col[slotM2]);
+                mergeMoments<cpu>(c[t], m[t], m2[t], col[slotCount], col[slotMean], col[slotM2]);
 #else
                 c[t] += col[slotCount];
 #endif
@@ -362,7 +377,7 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
             hi[t] = (zeros > 0.0 && 0.0 > hi[t]) ? 0.0 : hi[t];
 #endif
 #ifdef _CSR_CENTERED_ENABLE_
-            mergeMoments(c[t], m[t], m2[t], zeros, 0.0, 0.0);
+            mergeMoments<cpu>(c[t], m[t], m2[t], zeros, 0.0, 0.0);
 #endif
         }
 #ifdef _CSR_CENTERED_ENABLE_

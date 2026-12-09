@@ -19,10 +19,12 @@
 #include "algorithms/moments/low_order_moments_online.h"
 #include "data_management/data/csr_numeric_table.h"
 #include "data_management/data/homogen_numeric_table.h"
+#include "services/env_detect.h"
 
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace daal::algorithms::low_order_moments
@@ -145,7 +147,18 @@ static void checkCsrMoments()
     result->get(variation)->releaseBlockOfRows(block);
 }
 
-/// Runs `method` on `table` and returns all its results, one vector per ResultId.
+/// The results that `estimates` computes; the others are left unwritten.
+static std::vector<ResultId> computedIds(EstimatesToCompute estimates)
+{
+    if (estimates == estimatesMinMax) return { minimum, maximum };
+    if (estimates == estimatesMeanVariance) return { mean, variance };
+    std::vector<ResultId> ids;
+    for (size_t id = 0; id <= lastResultId; ++id) ids.push_back(ResultId(id));
+    return ids;
+}
+
+/// Runs `method` on `table` and returns its results, one vector per ResultId; the vectors of
+/// the results `estimates` does not compute are empty.
 template <typename FPType, Method method>
 static std::vector<std::vector<double> > computeAll(const NumericTablePtr & table, EstimatesToCompute estimates)
 {
@@ -154,16 +167,27 @@ static std::vector<std::vector<double> > computeAll(const NumericTablePtr & tabl
     algorithm.parameter.estimatesToCompute = estimates;
     REQUIRE(algorithm.compute().ok());
     const auto result = algorithm.getResult();
-    std::vector<std::vector<double> > all;
-    for (size_t id = 0; id <= lastResultId; ++id)
+    std::vector<std::vector<double> > all(lastResultId + 1);
+    for (ResultId id : computedIds(estimates))
     {
         BlockDescriptor<double> block;
-        result->get(ResultId(id))->getBlockOfRows(0, 1, readOnly, block);
-        all.emplace_back(block.getBlockPtr(), block.getBlockPtr() + table->getNumberOfColumns());
-        result->get(ResultId(id))->releaseBlockOfRows(block);
+        result->get(id)->getBlockOfRows(0, 1, readOnly, block);
+        all[id].assign(block.getBlockPtr(), block.getBlockPtr() + table->getNumberOfColumns());
+        result->get(id)->releaseBlockOfRows(block);
     }
     return all;
 }
+
+/// Sets the number of threads for the scope and restores the previous one.
+struct ScopedThreads
+{
+    explicit ScopedThreads(size_t n) : previous(services::Environment::getInstance()->getNumberOfThreads())
+    {
+        services::Environment::getInstance()->setNumberOfThreads(n);
+    }
+    ~ScopedThreads() { services::Environment::getInstance()->setNumberOfThreads(previous); }
+    const size_t previous;
+};
 
 /// Runs `method` online over `table` given twice and returns all its results, one vector per ResultId.
 template <typename FPType, Method method>
@@ -223,7 +247,9 @@ static NumericTablePtr makeWideTable(size_t nRows, size_t nFeatures, size_t unso
 // same order as in singlePassCSR, so the results agree bit for bit.
 TEMPLATE_TEST("fastCSR tiles give the results of singlePassCSR", "[unit][low_order_moments]", float, double)
 {
-    // Two row chunks; an unsorted row sends its chunk back to the kernel by rows.
+    // Two row chunks: one thread keeps them whole, 16 split them into tiles whatever the core count.
+    // An unsorted row sends its chunk back to the kernel by rows.
+    const ScopedThreads threads(GENERATE(size_t(1), size_t(16)));
     constexpr size_t nRows             = 30000;
     constexpr size_t nFeatures         = 9000;
     const size_t unsortedRow           = GENERATE(size_t(30000), size_t(29999), size_t(12345));
@@ -248,14 +274,7 @@ TEMPLATE_TEST("fastCSR tiles give the results of singlePassCSR", "[unit][low_ord
         }
     }
 
-    std::vector<ResultId> ids = { minimum, maximum };
-    if (estimates == estimatesMeanVariance) ids = { mean, variance };
-    if (estimates == estimatesAll)
-    {
-        ids.clear();
-        for (size_t id = 0; id <= lastResultId; ++id) ids.push_back(ResultId(id));
-    }
-    for (ResultId id : ids)
+    for (ResultId id : computedIds(estimates))
     {
         for (size_t j = 0; j < nFeatures; ++j)
         {
@@ -279,6 +298,57 @@ TEMPLATE_TEST("low order moments of a CSR table by each CSR method", "[unit][low
     SECTION("sumCSR")
     {
         checkCsrMoments<TestType, sumCSR>();
+    }
+}
+/// Checks the results of a column of one value whose square overflows: the centered moments
+/// are 0 and the raw sum of squares is inf, not NaN.
+template <typename FPType>
+static void checkHugeConstantColumn(const ResultPtr & result, FPType x, size_t nRows)
+{
+    auto at = [&](ResultId id) {
+        BlockDescriptor<FPType> block;
+        result->get(id)->getBlockOfRows(0, 1, readOnly, block);
+        const FPType value = block.getBlockPtr()[0];
+        result->get(id)->releaseBlockOfRows(block);
+        return value;
+    };
+    REQUIRE(at(minimum) == x);
+    REQUIRE(at(maximum) == x);
+    const double tol = std::is_same_v<FPType, float> ? 1e-4 : 1e-12;
+    REQUIRE(std::abs(double(at(mean)) - double(x)) <= tol * double(x));
+    REQUIRE(std::abs(double(at(sum)) - double(x) * double(nRows)) <= tol * double(x) * double(nRows));
+    REQUIRE(at(sumSquaresCentered) == FPType(0));
+    REQUIRE(at(variance) == FPType(0));
+    REQUIRE(at(standardDeviation) == FPType(0));
+    REQUIRE(std::isinf(at(sumSquares)));
+    REQUIRE(std::isinf(at(secondOrderRawMoment)));
+}
+
+TEMPLATE_TEST("low order moments of a constant column whose square overflows", "[unit][low_order_moments]", float, double)
+{
+    // One thread merges one partial result, so the centered moments stay exactly 0.
+    const ScopedThreads threads(1);
+    const TestType x   = std::is_same_v<TestType, float> ? TestType(1e30) : TestType(1e200);
+    const size_t nRows = 1000;
+    std::vector<TestType> values(nRows, x);
+    services::Status status;
+    auto table = HomogenNumericTable<TestType>::create(values.data(), 1, nRows, &status);
+    REQUIRE(status.ok());
+
+    SECTION("batch")
+    {
+        Batch<TestType, defaultDense> algorithm;
+        algorithm.input.set(data, table);
+        REQUIRE(algorithm.compute().ok());
+        checkHugeConstantColumn(algorithm.getResult(), x, nRows);
+    }
+    SECTION("online")
+    {
+        Online<TestType, defaultDense> algorithm;
+        algorithm.input.set(data, table);
+        REQUIRE(algorithm.compute().ok());
+        REQUIRE(algorithm.finalizeCompute().ok());
+        checkHugeConstantColumn(algorithm.getResult(), x, nRows);
     }
 }
 } // namespace daal::algorithms::low_order_moments

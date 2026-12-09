@@ -363,8 +363,9 @@ Status compute_estimates(NumericTable * dataTable, PartialResult * partialResult
             }
 
             /* loop invariants */
-            algorithmFPType n1_p_n2        = n_current + _td->nvectors;
-            algorithmFPType n1_m_n2        = n_current * _td->nvectors;
+            algorithmFPType n1_p_n2 = n_current + _td->nvectors;
+            algorithmFPType n1_m_n2 = n_current * _td->nvectors;
+            /* 0 on the first merge, where a select keeps a huge delta from giving inf * 0 */
             algorithmFPType delta_scale    = n1_m_n2 / n1_p_n2;
             algorithmFPType mean_scale     = algorithmFPType(1.0) / (n1_p_n2);
             algorithmFPType variance_scale = algorithmFPType(1.0) / (n1_p_n2 - algorithmFPType(1.0));
@@ -390,7 +391,8 @@ Status compute_estimates(NumericTable * dataTable, PartialResult * partialResult
 #endif
 #if defined _VARC_ENABLE_ || defined _STDEV_ENABLE_ || defined _VART_ENABLE_
                 _cd.variance[j] =
-                    (_td->varc[j] + _cd.variance[j] * (n_current - 1) + delta * delta * delta_scale) * variance_scale; /* merging variances */
+                    (_td->varc[j] + _cd.variance[j] * (n_current - 1) + (delta_scale > 0 ? delta * delta * delta_scale : algorithmFPType(0)))
+                    * variance_scale; /* merging variances */
 #endif
 #ifdef _MEAN_ENABLE_
                 _cd.mean[j] = (_cd.mean[j] * n_current + _td->mean[j] * _td->nvectors) * mean_scale; /* merging means */
