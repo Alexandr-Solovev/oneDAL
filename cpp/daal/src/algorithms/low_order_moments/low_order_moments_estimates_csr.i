@@ -73,9 +73,25 @@ inline void initColumns(double * const a, const size_t jBegin, const size_t jEnd
     }
 }
 
-/// Adds all values of the rows of a chunk to its running moments. Values of a column repeated
-/// in a row are summed, as in the dense row: sorted rows sum the adjacent repeats, the others go
-/// through a per-column scratch.
+/// Adds stored values of rows that do not repeat a column to the running moments of a chunk, in
+/// the given order.
+///
+/// @param[in,out] a       Running moments of the chunk, slotsPerColumn values per column
+/// @param[in]     values  Stored values
+/// @param[in]     cols    One-based column indices of the stored values
+/// @param[in]     n       Number of stored values
+template <typename algorithmFPType, typename Index, CpuType cpu>
+inline void accumulateSorted(double * const a, const algorithmFPType * const values, const Index * const cols, const size_t n)
+{
+    for (size_t k = 0; k < n; k++)
+    {
+        addObservation<cpu>(a + (size_t(cols[k]) - 1) * slotsPerColumn, double(values[k]));
+    }
+}
+
+/// Adds all values of the rows of a chunk to its running moments. Rows with strictly sorted
+/// indices go to accumulateSorted. Values of a column repeated in a row are summed, as in the
+/// dense row: sorted rows sum the adjacent repeats, the others go through a per-column scratch.
 ///
 /// @param[in,out] a           Running moments of the chunk, slotsPerColumn values per column
 /// @param[in]     values      Stored values of the chunk
@@ -89,81 +105,163 @@ Status accumulateRows(double * const a, const algorithmFPType * const values, co
 {
     TArrayScalable<size_t, cpu> seenRow;
     TArrayScalable<double, cpu> pending;
-    for (size_t r = 0; r < rows; r++)
+    for (size_t rBegin = 0; rBegin < rows;)
     {
-        const size_t begin = rowOffsets[r] - rowOffsets[0];
-        const size_t end   = rowOffsets[r + 1] - rowOffsets[0];
-        bool sorted        = true;
-        for (size_t k = begin + 1; k < end && sorted; k++)
+        size_t rEnd = rBegin + 1;
+        while (rEnd < rows && rowOffsets[rEnd] - rowOffsets[rBegin] < sortedSlabValues) rEnd++;
+        const size_t first = rowOffsets[rBegin] - rowOffsets[0];
+        if (strictlySortedRows<cpu>(cols + first, rowOffsets + rBegin, rEnd - rBegin))
         {
-            sorted = cols[k - 1] <= cols[k];
-        }
-        if (sorted)
-        {
-            for (size_t k = begin; k < end;)
-            {
-                const size_t j = cols[k];
-                double x       = values[k];
-                while (++k < end && cols[k] == j)
-                {
-                    x += values[k];
-                }
-                addObservation<cpu>(a + (j - 1) * slotsPerColumn, x);
-            }
+            accumulateSorted<algorithmFPType, size_t, cpu>(a, values + first, cols + first, rowOffsets[rEnd] - rowOffsets[rBegin]);
+            rBegin = rEnd;
             continue;
         }
-        if (!seenRow.get())
+        for (size_t r = rBegin; r < rEnd; r++)
         {
-            seenRow.reset(nFeatures);
-            pending.reset(nFeatures);
-            DAAL_CHECK_MALLOC(seenRow.get() && pending.get());
-            services::internal::service_memset_seq<size_t, cpu>(seenRow.get(), noRow, nFeatures);
+            const size_t begin = rowOffsets[r] - rowOffsets[0];
+            const size_t end   = rowOffsets[r + 1] - rowOffsets[0];
+            bool sorted        = true;
+            for (size_t k = begin + 1; k < end && sorted; k++)
+            {
+                sorted = cols[k - 1] <= cols[k];
+            }
+            if (sorted)
+            {
+                for (size_t k = begin; k < end;)
+                {
+                    const size_t j = cols[k];
+                    double x       = values[k];
+                    while (++k < end && cols[k] == j)
+                    {
+                        x += values[k];
+                    }
+                    addObservation<cpu>(a + (j - 1) * slotsPerColumn, x);
+                }
+                continue;
+            }
+            if (!seenRow.get())
+            {
+                seenRow.reset(nFeatures);
+                pending.reset(nFeatures);
+                DAAL_CHECK_MALLOC(seenRow.get() && pending.get());
+                services::internal::service_memset_seq<size_t, cpu>(seenRow.get(), noRow, nFeatures);
+            }
+            for (size_t k = begin; k < end; k++)
+            {
+                const size_t j = cols[k] - 1;
+                pending[j]     = (seenRow[j] == r) ? pending[j] + values[k] : double(values[k]);
+                seenRow[j]     = r;
+            }
+            for (size_t k = begin; k < end; k++)
+            {
+                const size_t j = cols[k] - 1;
+                if (seenRow[j] != r) continue;
+                addObservation<cpu>(a + j * slotsPerColumn, pending[j]);
+                seenRow[j] = noRow;
+            }
         }
-        for (size_t k = begin; k < end; k++)
-        {
-            const size_t j = cols[k] - 1;
-            pending[j]     = (seenRow[j] == r) ? pending[j] + values[k] : double(values[k]);
-            seenRow[j]     = r;
-        }
-        for (size_t k = begin; k < end; k++)
-        {
-            const size_t j = cols[k] - 1;
-            if (seenRow[j] != r) continue;
-            addObservation<cpu>(a + j * slotsPerColumn, pending[j]);
-            seenRow[j] = noRow;
-        }
+        rBegin = rEnd;
     }
     return Status();
 }
 
-/// Adds the values of one column block of the rows of a chunk to its running moments. For each
-/// row the block is a range of stored values found by the pre-pass, so this is the same sequence
-/// of updates as accumulateRows.
+/// Adds all values of the chunks to their running moments, the tiles of columns of each chunk
+/// in parallel. A pass groups the values of some rows of each chunk by tile; each tile then adds
+/// its values in the order of the rows, which is the sequence of updates of accumulateRows. A
+/// pass of a chunk with a row that is not strictly sorted goes to accumulateRows.
 ///
-/// @param[in,out] a       Running moments of the chunk, slotsPerColumn values per column
-/// @param[in]     values  Stored values of the chunk
-/// @param[in]     cols    One-based column indices of the stored values
-/// @param[in]     begins  First stored value of the block in each row, from the chunk start
-/// @param[in]     ends    Stored value past the last one of the block in each row
-/// @param[in]     rows    Number of rows in the chunk
+/// @param[in,out] acc        Running moments of the chunks, `stride` values per chunk
+/// @param[in]     stride     Number of columns times slotsPerColumn
+/// @param[in]     blocks     Rows of each chunk
+/// @param[in]     nChunks    Number of chunks
+/// @param[in]     chunkRows  Number of rows in a chunk; the last one may have fewer
+/// @param[in]     nRows      Number of rows in the table
+/// @param[in]     nFeatures  Number of columns
+/// @param[in,out] ws         The tiles and the buffers of the passes
 template <typename algorithmFPType, CpuType cpu>
-void accumulateTile(double * const a, const algorithmFPType * const values, const size_t * const cols, const uint32_t * const begins,
-                    const uint32_t * const ends, const size_t rows)
+Status accumulateTiled(double * const acc, const size_t stride, const ReadRowsCSR<algorithmFPType, cpu> * const blocks, const size_t nChunks,
+                       const size_t chunkRows, const size_t nRows, const size_t nFeatures, TileWorkspace<algorithmFPType, cpu> & ws)
 {
-    for (size_t r = 0; r < rows; r++)
+    const ColumnTiles<cpu> & tiles = ws.tiles;
+    const size_t nTiles            = tiles.nTiles;
+    const size_t nPieces           = ws.nPieces;
+    daal::threader_for(nChunks * nTiles, 1, [&](size_t i) {
+        const size_t t = i % nTiles;
+        initColumns<cpu>(acc + (i / nTiles) * stride, tiles.firstColumn[t], tiles.firstColumn[t + 1]);
+    });
+
+    SafeStatus safeStat;
+    for (size_t iChunk = 0; iChunk < nChunks; iChunk++) ws.rowEnd[iChunk] = 0;
+    for (;;)
     {
-        const size_t end = ends[r];
-        for (size_t k = begins[r]; k < end;)
+        /* The next rows of each chunk that fill its buffers at most; a longer row is a pass that goes by rows */
+        bool anyRows = false;
+        for (size_t iChunk = 0; iChunk < nChunks; iChunk++)
         {
-            const size_t j = cols[k];
-            double x       = values[k];
-            while (++k < end && cols[k] == j)
-            {
-                x += values[k];
-            }
-            addObservation<cpu>(a + (j - 1) * slotsPerColumn, x);
+            const size_t rows         = (iChunk + 1 == nChunks) ? nRows - iChunk * chunkRows : chunkRows;
+            const size_t * const offs = blocks[iChunk].rows();
+            const size_t rBegin       = ws.rowEnd[iChunk];
+            ws.rowBegin[iChunk]       = rBegin;
+            if (rBegin == rows) continue;
+            const size_t * const past = services::internal::upperBound<cpu>(offs + rBegin + 1, offs + rows + 1, offs[rBegin] + ws.passValues);
+            const size_t rEnd         = size_t(past - offs) - 1;
+            ws.rowEnd[iChunk]         = rEnd > rBegin ? rEnd : rBegin + 1;
+            ws.sorted[iChunk]         = (offs[ws.rowEnd[iChunk]] - offs[rBegin] <= ws.passValues) ? 1 : 0;
+            anyRows                   = true;
         }
+        if (!anyRows) break;
+
+        daal::threader_for(nChunks * nPieces, 1, [&](size_t i) {
+            const size_t iChunk   = i / nPieces;
+            const size_t p        = i % nPieces;
+            const size_t rBegin   = ws.rowBegin[iChunk];
+            const size_t passRows = ws.rowEnd[iChunk] - rBegin;
+            ws.pieceSorted[i]     = 1;
+            if (passRows == 0 || !ws.sorted[iChunk]) return;
+            const size_t * const offs = blocks[iChunk].rows();
+            const size_t pBegin       = rBegin + p * passRows / nPieces;
+            const size_t pEnd         = rBegin + (p + 1) * passRows / nPieces;
+            const size_t pFirst       = offs[pBegin] - offs[0];
+            const size_t * const cols = blocks[iChunk].cols() + pFirst;
+            ws.pieceSorted[i]         = strictlySortedRows<cpu>(cols, offs + pBegin, pEnd - pBegin) ? 1 : 0;
+            if (!ws.pieceSorted[i]) return;
+            groupByTile<algorithmFPType, cpu>(tiles, blocks[iChunk].values() + pFirst, cols, offs[pEnd] - offs[pBegin], offs[pBegin] - offs[rBegin],
+                                              ws.values.get() + iChunk * ws.passValues, ws.cols.get() + iChunk * ws.passValues,
+                                              ws.tileStart.get() + i * ws.stride, ws.cursor.get() + i * ws.stride);
+        });
+        for (size_t i = 0; i < nChunks * nPieces; i++)
+        {
+            if (!ws.pieceSorted[i]) ws.sorted[i / nPieces] = 0;
+        }
+
+        daal::threader_for(nChunks * nTiles, 1, [&](size_t i) {
+            const size_t iChunk = i / nTiles;
+            const size_t t      = i % nTiles;
+            const size_t rBegin = ws.rowBegin[iChunk];
+            const size_t rEnd   = ws.rowEnd[iChunk];
+            if (rBegin == rEnd) return;
+            double * const a = acc + iChunk * stride;
+            if (ws.sorted[iChunk])
+            {
+                const algorithmFPType * const values = ws.values.get() + iChunk * ws.passValues;
+                const uint32_t * const cols          = ws.cols.get() + iChunk * ws.passValues;
+                for (size_t p = 0; p < nPieces; p++)
+                {
+                    const uint32_t * const start = ws.tileStart.get() + (iChunk * nPieces + p) * ws.stride + t;
+                    accumulateSorted<algorithmFPType, uint32_t, cpu>(a, values + start[0], cols + start[0], start[1] - start[0]);
+                }
+            }
+            else if (t == 0)
+            {
+                const size_t * const offs = blocks[iChunk].rows();
+                const size_t first        = offs[rBegin] - offs[0];
+                safeStat |= accumulateRows<algorithmFPType, cpu>(a, blocks[iChunk].values() + first, blocks[iChunk].cols() + first, offs + rBegin,
+                                                                 rEnd - rBegin, nFeatures);
+            }
+        });
+        DAAL_CHECK_SAFE_STATUS();
     }
+    return Status();
 }
 
 /// Moments of all rows of a CSR table, from its stored values only. Each chunk runs Welford's
@@ -172,6 +270,8 @@ void accumulateTile(double * const a, const algorithmFPType * const values, cons
 /// The sum and the sum of squares are derived from the mean and the centered sum of squares.
 ///
 /// @param[in]  table      The CSR table
+/// @param[in]  nRows      Number of rows
+/// @param[in]  nFeatures  Number of columns
 /// @param[in]  userSums   Precomputed column sums used for the mean, or nullptr
 /// @param[in]  tiled      Splits the columns of each chunk into tiles that run in parallel
 /// @param[out] moments    The moments of the enabled estimates; `sum` holds `userSums` when they are given
@@ -187,33 +287,19 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
     const size_t nnzTotal  = table.getDataSize();
     const size_t chunkRows = rowsPerChunk<cpu>(nRows, nFeatures, nnzTotal);
     const size_t nChunks   = (nRows + chunkRows - 1) / chunkRows;
-    size_t nBlocks         = tiled ? columnBlocks<cpu>(nRows, nFeatures, nnzTotal, nChunks, threader_get_threads_number()) : 1;
     DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, nFeatures, slotsPerColumn);
     const size_t stride = nFeatures * slotsPerColumn;
     DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, nChunks, stride);
     TArrayScalable<double, cpu> acc(nChunks * stride);
     DAAL_CHECK_MALLOC(acc.get());
 
-    /* Bounds of each block in each row; without them the chunks go by rows */
-    TArrayScalable<uint32_t, cpu> bounds;
-    TArray<int, cpu> pieceUnsorted;
-    TArray<int, cpu> unsorted;
-    if (nBlocks > 1)
-    {
-        bounds.reset(nRows * (nBlocks + 1));
-        pieceUnsorted.reset(nChunks * nBlocks);
-        unsorted.reset(nChunks);
-    }
-    if (!bounds.get() || !pieceUnsorted.get() || !unsorted.get())
-    {
-        bounds.reset();
-        pieceUnsorted.reset();
-        unsorted.reset();
-        nBlocks = 1;
-    }
+    /* Without the buffers of the tiles the chunks go by rows */
+    TileWorkspace<algorithmFPType, cpu> ws;
+    const size_t nTiles = tiled ? tileCount<cpu>(nFeatures, nnzTotal, nChunks, threader_get_threads_number()) : 1;
+    const bool byTiles  = nTiles > 1 && ws.init(nFeatures, nChunks, nTiles);
 
     SafeStatus safeStat;
-    if (nBlocks == 1)
+    if (!byTiles)
     {
         daal::threader_for(nChunks, 1, [&](size_t iChunk) {
             double * const a = acc.get() + iChunk * stride;
@@ -231,7 +317,7 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
     }
     else
     {
-        /* Tiles of a chunk share its rows, read once */
+        /* The chunks are read first: the tiles are balanced on a sample of all of them */
         TArray<ReadRowsCSR<algorithmFPType, cpu>, cpu> blocks(nChunks);
         DAAL_CHECK_MALLOC(blocks.get());
         daal::threader_for(nChunks, 1, [&](size_t iChunk) {
@@ -244,71 +330,18 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
         });
         DAAL_CHECK_SAFE_STATUS();
 
-        /* The bounds are stored block by block, so that a tile reads two sequential arrays */
-        const size_t blockWidth     = (nFeatures + nBlocks - 1) / nBlocks;
-        const size_t piecesPerChunk = nBlocks;
-        const size_t pieceRows      = (chunkRows + piecesPerChunk - 1) / piecesPerChunk;
-        const size_t nPieces        = nChunks * piecesPerChunk;
-        daal::threader_for(nPieces, 1, [&](size_t iPiece) {
-            const size_t iChunk       = iPiece / piecesPerChunk;
-            const size_t start        = iChunk * chunkRows;
-            const size_t rows         = (iChunk + 1 == nChunks) ? nRows - start : chunkRows;
-            const size_t rBegin       = (iPiece % piecesPerChunk) * pieceRows;
-            const size_t rEnd         = (rBegin + pieceRows > rows) ? rows : rBegin + pieceRows;
-            const size_t * const offs = blocks[iChunk].rows();
-            const size_t * const cols = blocks[iChunk].cols();
-            // Offsets from the chunk start must fit the bounds; a larger chunk goes by rows.
-            bool sorted = offs[rows] - offs[0] <= size_t(MaxVal<uint32_t>::get());
-            for (size_t r = rBegin; r < rEnd && sorted; r++)
-            {
-                const size_t base = offs[r] - offs[0];
-                const size_t end  = offs[r + 1] - offs[0];
-                for (size_t k = base + 1; k < end; k++)
-                {
-                    sorted &= cols[k - 1] <= cols[k];
-                }
-                uint32_t * const bnd = bounds.get() + start + r;
-                size_t k             = base;
-                bnd[0]               = uint32_t(base);
-                for (size_t b = 1; b < nBlocks; b++)
-                {
-                    while (k < end && cols[k] <= b * blockWidth) k++;
-                    bnd[b * nRows] = uint32_t(k);
-                }
-                bnd[nBlocks * nRows] = uint32_t(end);
-            }
-            pieceUnsorted[iPiece] = sorted ? 0 : 1;
-        });
-        for (size_t iChunk = 0; iChunk < nChunks; iChunk++)
+        /* The tiles are balanced on the values of rows taken at a regular step */
+        constexpr size_t sampleValues = size_t(1) << 16;
+        const size_t rowStep          = nnzTotal / sampleValues + 1;
+        for (size_t r = 0; r < nRows; r += rowStep)
         {
-            int any = 0;
-            for (size_t p = 0; p < piecesPerChunk; p++) any |= pieceUnsorted[iChunk * piecesPerChunk + p];
-            unsorted[iChunk] = any;
+            const size_t iChunk       = r / chunkRows;
+            const size_t * const offs = blocks[iChunk].rows() + (r - iChunk * chunkRows);
+            ws.tiles.sample(blocks[iChunk].cols() + (offs[0] - blocks[iChunk].rows()[0]), offs[1] - offs[0]);
         }
+        DAAL_CHECK_STATUS(st, ws.tiles.balance(nTiles));
 
-        /* A chunk with an unsorted row goes by rows; the others by tiles */
-        daal::threader_for(nChunks * nBlocks, 1, [&](size_t iTile) {
-            const size_t iChunk = iTile / nBlocks;
-            if (unsorted[iChunk]) return;
-            const size_t iBlock = iTile % nBlocks;
-            const size_t jBegin = iBlock * blockWidth;
-            const size_t jEnd   = (jBegin + blockWidth > nFeatures) ? nFeatures : jBegin + blockWidth;
-            const size_t start  = iChunk * chunkRows;
-            const size_t rows   = (iChunk + 1 == nChunks) ? nRows - start : chunkRows;
-            double * const a    = acc.get() + iChunk * stride;
-            if (jBegin < jEnd) initColumns<cpu>(a, jBegin, jEnd);
-            const uint32_t * const begins = bounds.get() + iBlock * nRows + start;
-            accumulateTile<algorithmFPType, cpu>(a, blocks[iChunk].values(), blocks[iChunk].cols(), begins, begins + nRows, rows);
-        });
-        daal::threader_for(nChunks, 1, [&](size_t iChunk) {
-            if (!unsorted[iChunk]) return;
-            const size_t rows = (iChunk + 1 == nChunks) ? nRows - iChunk * chunkRows : chunkRows;
-            double * const a  = acc.get() + iChunk * stride;
-            initColumns<cpu>(a, 0, nFeatures);
-            safeStat |=
-                accumulateRows<algorithmFPType, cpu>(a, blocks[iChunk].values(), blocks[iChunk].cols(), blocks[iChunk].rows(), rows, nFeatures);
-        });
-        DAAL_CHECK_SAFE_STATUS();
+        DAAL_CHECK_STATUS(st, (accumulateTiled<algorithmFPType, cpu>(acc.get(), stride, blocks.get(), nChunks, chunkRows, nRows, nFeatures, ws)));
     }
 
     /* Merge the chunks in order, a block of columns per task, then add the implicit zeros */

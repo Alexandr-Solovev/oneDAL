@@ -211,24 +211,25 @@ static std::vector<std::vector<double> > computeAllOnline(const NumericTablePtr 
     return all;
 }
 
-/// A table wide enough for fastCSR to split its columns into tiles, with values repeated in a
-/// row; `unsortedRow` names a row whose indices are put out of order, or is nRows for none.
+/// A CSR table with `perRow` random columns in each row, strictly sorted. The first `repeatRows`
+/// rows repeat their first column, and row `unsortedRow`, if there is one, is out of order.
 template <typename FPType>
-static NumericTablePtr makeWideTable(size_t nRows, size_t nFeatures, size_t unsortedRow, std::vector<FPType> & values,
-                                     std::vector<size_t> & colIndices, std::vector<size_t> & rowOffsets)
+static NumericTablePtr makeWideTable(size_t nRows, size_t nFeatures, size_t perRow, size_t repeatRows, size_t unsortedRow,
+                                     std::vector<FPType> & values, std::vector<size_t> & colIndices, std::vector<size_t> & rowOffsets)
 {
     std::mt19937 gen(4070);
     std::uniform_real_distribution<double> noise(-1.0, 1.0);
     std::uniform_int_distribution<size_t> column(0, nFeatures - 1);
     rowOffsets.assign(nRows + 1, 0);
+    std::vector<size_t> js;
     for (size_t i = 0; i < nRows; ++i)
     {
         rowOffsets[i] = values.size() + 1;
-        std::vector<size_t> js(48);
+        js.resize(perRow);
         for (auto & j : js) j = column(gen);
-        // A third of the rows repeat their first column.
-        if (i % 3 == 0) js.push_back(js[0]);
         std::sort(js.begin(), js.end());
+        js.erase(std::unique(js.begin(), js.end()), js.end());
+        if (i < repeatRows) js.insert(js.begin(), js[0]);
         if (i == unsortedRow) std::swap(js.front(), js.back());
         for (size_t j : js)
         {
@@ -244,12 +245,20 @@ static NumericTablePtr makeWideTable(size_t nRows, size_t nFeatures, size_t unso
     return table;
 }
 
+/// True when fastCSR splits the chunks of such a table into tiles with `nThreads` threads.
+static bool splitsIntoTiles(size_t nRows, size_t nFeatures, size_t nnz, size_t nThreads)
+{
+    const size_t chunkRows = internal::csr::rowsPerChunk<DAAL_BASE_CPU>(nRows, nFeatures, nnz);
+    const size_t nChunks   = (nRows + chunkRows - 1) / chunkRows;
+    return internal::csr::tileCount<DAAL_BASE_CPU>(nFeatures, nnz, nChunks, nThreads) > 1;
+}
+
 // fastCSR splits a wide table into tiles of columns; each column sees the same updates in the
 // same order as in singlePassCSR, so the results agree bit for bit.
 TEMPLATE_TEST("fastCSR tiles give the results of singlePassCSR", "[unit][low_order_moments]", float, double)
 {
     // Two row chunks: one thread keeps them whole, 16 split them into tiles whatever the core count.
-    // An unsorted row sends its chunk back to the kernel by rows.
+    // The first chunk has rows that repeat a column and goes by rows; so does the chunk of an unsorted row.
     const ScopedThreads threads(GENERATE(size_t(1), size_t(16)));
     constexpr size_t nRows             = 30000;
     constexpr size_t nFeatures         = 9000;
@@ -257,12 +266,10 @@ TEMPLATE_TEST("fastCSR tiles give the results of singlePassCSR", "[unit][low_ord
     const EstimatesToCompute estimates = GENERATE(estimatesAll, estimatesMinMax, estimatesMeanVariance);
     std::vector<TestType> values;
     std::vector<size_t> colIndices, rowOffsets;
-    const auto table = makeWideTable<TestType>(nRows, nFeatures, unsortedRow, values, colIndices, rowOffsets);
+    const auto table = makeWideTable<TestType>(nRows, nFeatures, 48, 100, unsortedRow, values, colIndices, rowOffsets);
 
     // 16 threads must split the chunks, or both methods go by rows and the comparison shows nothing.
-    const size_t chunkRows = internal::csr::rowsPerChunk<DAAL_BASE_CPU>(nRows, nFeatures, values.size());
-    const size_t nChunks   = (nRows + chunkRows - 1) / chunkRows;
-    REQUIRE(internal::csr::columnBlocks<DAAL_BASE_CPU>(nRows, nFeatures, values.size(), nChunks, 16) > 1);
+    REQUIRE(splitsIntoTiles(nRows, nFeatures, values.size(), 16));
 
     const auto fast   = computeAll<TestType, fastCSR>(table, estimates);
     const auto single = computeAll<TestType, singlePassCSR>(table, estimates);
@@ -287,6 +294,30 @@ TEMPLATE_TEST("fastCSR tiles give the results of singlePassCSR", "[unit][low_ord
             INFO("result " << int(id) << ", column " << j);
             REQUIRE(fast[id][j] == single[id][j]);
         }
+    }
+}
+
+// A chunk with more values than a pass of the tiles copies is taken in several passes.
+TEMPLATE_TEST("fastCSR tiles take a large chunk in several passes", "[unit][low_order_moments]", float, double)
+{
+    constexpr size_t nThreads = 16;
+    const ScopedThreads threads(nThreads);
+    constexpr size_t nRows     = 72000;
+    constexpr size_t nFeatures = 72000;
+    std::vector<TestType> values;
+    std::vector<size_t> colIndices, rowOffsets;
+    const auto table = makeWideTable<TestType>(nRows, nFeatures, 64, 0, nRows, values, colIndices, rowOffsets);
+    REQUIRE(splitsIntoTiles(nRows, nFeatures, values.size(), nThreads));
+    REQUIRE(internal::csr::rowsPerChunk<DAAL_BASE_CPU>(nRows, nFeatures, values.size()) == nRows);
+    REQUIRE(values.size() > internal::csr::tilePassValues<DAAL_BASE_CPU>(1));
+
+    const auto fast   = computeAll<TestType, fastCSR>(table, estimatesAll);
+    const auto single = computeAll<TestType, singlePassCSR>(table, estimatesAll);
+    for (size_t id = 0; id <= lastResultId; ++id)
+    {
+        // One comparison per result keeps the assertion count small on this many columns.
+        INFO("result " << id);
+        REQUIRE(fast[id] == single[id]);
     }
 }
 
