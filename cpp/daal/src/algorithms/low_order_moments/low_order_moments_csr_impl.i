@@ -130,8 +130,8 @@ constexpr size_t sortedSlabValues = 2048;
 template <CpuType cpu>
 inline size_t tileCount(size_t nFeatures, size_t nnz, size_t nChunks, size_t nThreads)
 {
-    // A tile pays for the grouping of its values from a few thousand of them.
-    constexpr size_t minValuesPerTile = 8192;
+    // A tile of a chunk is a task of each pass; fewer values do not pay for the tasks and the grouping.
+    constexpr size_t minValuesPerTile = size_t(1) << 16;
     constexpr size_t maxTiles         = 4096;
     // The tiles keep 32-bit column indices.
     if (nChunks * 4 > nThreads || nFeatures > size_t(MaxVal<uint32_t>::get())) return 1;
