@@ -138,7 +138,10 @@ inline size_t columnBlocks(size_t nRows, size_t nFeatures, size_t nnz, size_t nC
     nBlocks               = nBlocks > byRows ? byRows : nBlocks;
     nBlocks               = nBlocks > byValues ? byValues : nBlocks;
     nBlocks               = nBlocks > nFeatures ? nFeatures : nBlocks;
-    return nBlocks < 1 ? 1 : nBlocks;
+    // The tiles keep nRows * (nBlocks + 1) offsets.
+    bool tooManyOffsets = false;
+    DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION_BOOL(size_t, nRows, nBlocks + 1, tooManyOffsets);
+    return (nBlocks < 1 || tooManyOffsets) ? 1 : nBlocks;
 }
 
 /// Merges the moments (cB, meanB, m2B) into (cA, meanA, m2A), Chan et al.; either side may be empty.

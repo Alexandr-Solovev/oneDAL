@@ -20,6 +20,7 @@
 #include "data_management/data/csr_numeric_table.h"
 #include "data_management/data/homogen_numeric_table.h"
 #include "services/env_detect.h"
+#include "src/algorithms/low_order_moments/low_order_moments_csr_impl.i"
 
 #include <algorithm>
 #include <cmath>
@@ -258,6 +259,11 @@ TEMPLATE_TEST("fastCSR tiles give the results of singlePassCSR", "[unit][low_ord
     std::vector<size_t> colIndices, rowOffsets;
     const auto table = makeWideTable<TestType>(nRows, nFeatures, unsortedRow, values, colIndices, rowOffsets);
 
+    // 16 threads must split the chunks, or both methods go by rows and the comparison shows nothing.
+    const size_t chunkRows = internal::csr::rowsPerChunk<DAAL_BASE_CPU>(nRows, nFeatures, values.size());
+    const size_t nChunks   = (nRows + chunkRows - 1) / chunkRows;
+    REQUIRE(internal::csr::columnBlocks<DAAL_BASE_CPU>(nRows, nFeatures, values.size(), nChunks, 16) > 1);
+
     const auto fast   = computeAll<TestType, fastCSR>(table, estimates);
     const auto single = computeAll<TestType, singlePassCSR>(table, estimates);
     if (estimates == estimatesAll)
@@ -300,6 +306,7 @@ TEMPLATE_TEST("low order moments of a CSR table by each CSR method", "[unit][low
         checkCsrMoments<TestType, sumCSR>();
     }
 }
+
 /// Checks the results of a column of one value whose square overflows: the centered moments
 /// are 0 and the raw sum of squares is inf, not NaN.
 template <typename FPType>

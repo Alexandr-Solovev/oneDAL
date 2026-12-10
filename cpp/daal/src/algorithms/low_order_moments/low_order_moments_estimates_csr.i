@@ -198,7 +198,7 @@ Status computeMoments(CSRNumericTableIface & table, size_t nRows, size_t nFeatur
     TArrayScalable<uint32_t, cpu> bounds;
     TArray<int, cpu> pieceUnsorted;
     TArray<int, cpu> unsorted;
-    if (nBlocks > 1 && nRows <= MaxVal<size_t>::get() / (nBlocks + 1))
+    if (nBlocks > 1)
     {
         bounds.reset(nRows * (nBlocks + 1));
         pieceUnsorted.reset(nChunks * nBlocks);
