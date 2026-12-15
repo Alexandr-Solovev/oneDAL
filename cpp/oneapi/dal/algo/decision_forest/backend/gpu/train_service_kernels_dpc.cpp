@@ -19,6 +19,7 @@
 #include "oneapi/dal/table/row_accessor.hpp"
 #include "oneapi/dal/detail/profiler.hpp"
 #include "oneapi/dal/algo/decision_forest/backend/gpu/train_helpers.hpp"
+#include "oneapi/dal/algo/decision_forest/backend/gpu/df_debug.hpp"
 
 #ifdef ONEDAL_DATA_PARALLEL
 
@@ -278,6 +279,15 @@ sycl::event train_service_kernels<Float, Bin, Index, Task>::do_level_partition_b
     const sycl::nd_range<1> nd_range =
         bk::make_multiple_nd_range_1d(preferable_partition_groups_count_ * krn_local_size,
                                       krn_local_size);
+
+    DF_DEBUG_TRACE("partition: nodes=",
+                   node_count,
+                   " blocks=",
+                   total_block_count,
+                   " work-group size=",
+                   krn_local_size,
+                   " tree order count=",
+                   tree_order.get_count());
 
     auto event = queue_.submit([&](sycl::handler& cgh) {
         cgh.depends_on(deps);
@@ -748,6 +758,14 @@ sycl::event train_service_kernels<Float, Bin, Index, Task>::get_oob_row_list(
     Index total_oob_row_count = 0;
 
     last_event = oob_row_count_list.fill(queue_, 0);
+    DF_DEBUG_TRACE("oob row list: trees=",
+                   node_count,
+                   " rows=",
+                   block_row_count,
+                   " rows per tree=",
+                   global_row_count,
+                   " partial sums=",
+                   sbg_sum_count);
 
     auto node_list_host = node_list.to_host(queue_, deps);
     auto node_list_host_ptr = node_list_host.get_data();
@@ -786,6 +804,7 @@ sycl::event train_service_kernels<Float, Bin, Index, Task>::get_oob_row_list(
     auto oob_row_count_host = oob_row_count_list.to_host(queue_, { last_event });
     const Index* oob_row_count_host_ptr = oob_row_count_host.get_data();
     total_oob_row_count = oob_row_count_host_ptr[node_count];
+    DF_DEBUG_TRACE("oob row list: rows counted, total oob rows=", total_oob_row_count);
 
     if (total_oob_row_count > 0) {
         // assign buffer of required size to the input oob_row_list buffer

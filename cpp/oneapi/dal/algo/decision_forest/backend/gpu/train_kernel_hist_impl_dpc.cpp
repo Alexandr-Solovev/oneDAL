@@ -24,6 +24,7 @@
 #ifdef ONEDAL_DATA_PARALLEL
 
 #include "oneapi/dal/algo/decision_forest/backend/gpu/train_kernel_hist_impl.hpp"
+#include "oneapi/dal/algo/decision_forest/backend/gpu/df_debug.hpp"
 
 namespace oneapi::dal::decision_forest::backend {
 
@@ -99,7 +100,9 @@ Index train_kernel_hist_impl<Float, Bin, Index, Task>::get_row_total_count(bool 
 
     if (distr_mode) {
         ONEDAL_PROFILER_TASK(allreduce_row_total_count);
+        DF_DEBUG_TRACE("train allreduce row_total_count begin: local rows=", row_count);
         comm_.allreduce(row_total_count).wait();
+        DF_DEBUG_TRACE("train allreduce row_total_count done: total rows=", row_total_count);
     }
 
     return row_total_count;
@@ -115,7 +118,9 @@ Index train_kernel_hist_impl<Float, Bin, Index, Task>::get_global_row_offset(boo
         Index* row_count_list_host_ptr = row_count_list_host.get_mutable_data();
         {
             ONEDAL_PROFILER_TASK(allgather_row_count);
+            DF_DEBUG_TRACE("train allgather row_count begin");
             comm_.allgather(row_count, row_count_list_host.flatten()).wait();
+            DF_DEBUG_TRACE("train allgather row_count done");
         }
 
         for (std::int64_t i = 0; i < comm_.get_rank(); ++i) {
@@ -220,7 +225,9 @@ void train_kernel_hist_impl<Float, Bin, Index, Task>::init_params(train_context_
                                                  comm_,
                                                  desc.get_min_bin_size(),
                                                  desc.get_max_bins());
+    DF_DEBUG_TRACE("train feature binning begin");
     ind_ftrs(data).wait_and_throw();
+    DF_DEBUG_TRACE("train feature binning done: total bins=", ind_ftrs.get_total_bin_count());
 
     ctx.total_bin_count_ = ind_ftrs.get_total_bin_count();
     full_data_nd_ = ind_ftrs.get_full_data();
@@ -248,7 +255,9 @@ void train_kernel_hist_impl<Float, Bin, Index, Task>::init_params(train_context_
             if (ctx.distr_mode_) {
                 {
                     ONEDAL_PROFILER_TASK(allreduce_total_weight);
+                    DF_DEBUG_TRACE("train allreduce total_weight begin");
                     comm_.allreduce(total_weight).wait();
+                    DF_DEBUG_TRACE("train allreduce total_weight done");
                 }
             }
             ctx.min_weight_leaf_ = min_weight_fraction * total_weight;
@@ -1198,8 +1207,10 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
                                                          deps);
             {
                 ONEDAL_PROFILER_TASK(allreduce_class_hist_list, queue_);
+                DF_DEBUG_TRACE("initial histogram allreduce class_hist_list begin");
                 comm_.allreduce(imp_data_list.class_hist_list_.flatten(queue_, { last_event }))
                     .wait();
+                DF_DEBUG_TRACE("initial histogram allreduce class_hist_list done");
             }
             last_event = compute_initial_imp_for_node_list(ctx,
                                                            imp_data_list,
@@ -1219,7 +1230,9 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
                                                    deps);
             {
                 ONEDAL_PROFILER_TASK(sum_list, queue_);
+                DF_DEBUG_TRACE("initial histogram allreduce sum_list begin");
                 comm_.allreduce(sum_list.flatten(queue_, { last_event })).wait();
+                DF_DEBUG_TRACE("initial histogram allreduce sum_list done");
             }
             last_event = compute_initial_sum2cent_local(ctx,
                                                         response,
@@ -1231,7 +1244,9 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::compute_initial_his
                                                         { last_event });
             {
                 ONEDAL_PROFILER_TASK(allreduce_sum2cent_list, queue_);
+                DF_DEBUG_TRACE("initial histogram allreduce sum2cent_list begin");
                 comm_.allreduce(sum2cent_list.flatten(queue_, { last_event })).wait();
+                DF_DEBUG_TRACE("initial histogram allreduce sum2cent_list done");
             }
             last_event = fin_initial_imp(ctx,
                                          node_list,
@@ -1827,11 +1842,14 @@ sycl::event train_kernel_hist_impl<Float, Bin, Index, Task>::finalize_oob_error(
         if (ctx.distr_mode_) {
             {
                 ONEDAL_PROFILER_TASK(allreduce_predicted_count);
+                DF_DEBUG_TRACE("train allreduce oob predicted_count begin");
                 comm_.allreduce(predicted_count).wait();
             }
             {
                 ONEDAL_PROFILER_TASK(allreduce_oob_err);
+                DF_DEBUG_TRACE("train allreduce oob_err begin");
                 comm_.allreduce(oob_err).wait();
+                DF_DEBUG_TRACE("train allreduce oob_err done");
             }
         }
 
@@ -1891,16 +1909,107 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
     const descriptor_t& desc,
     const table& data,
     const table& responses,
-    const table& weights) {
+    const table& weights) try {
     using imp_data_mng_t = impurity_data_manager<Float, Index, Task>;
     using tree_level_record_t = tree_level_record<Float, Index, Task>;
     ONEDAL_PROFILER_TASK(decision_forest_algo, queue_);
+    df_debug_set_rank(comm_.get_rank(), comm_.get_rank_count());
+    const std::int64_t debug_failed_before = df_debug_thread_state().failed_check_count;
+    DF_DEBUG_TRACE("train begin: task=",
+                   std::is_same_v<Task, task::classification> ? "classification" : "regression",
+                   " float=",
+                   sizeof(Float) == sizeof(float) ? "float" : "double",
+                   " rows=",
+                   data.get_row_count(),
+                   " columns=",
+                   data.get_column_count(),
+                   " rank_count=",
+                   comm_.get_rank_count(),
+                   " device=",
+                   queue_.get_device().get_info<sycl::info::device::name>(),
+                   " debug_level=",
+                   df_debug_level());
     validate_input(desc, data, responses);
 
     train_context_t ctx;
     init_params(ctx, desc, data, responses, weights);
+    DF_DEBUG_TRACE("train params: rows_local=",
+                   ctx.row_count_,
+                   " rows_total=",
+                   ctx.row_total_count_,
+                   " global_row_offset=",
+                   ctx.global_row_offset_,
+                   " columns=",
+                   ctx.column_count_,
+                   " class_count=",
+                   ctx.class_count_,
+                   " tree_count=",
+                   ctx.tree_count_,
+                   " tree_in_block=",
+                   ctx.tree_in_block_,
+                   " max_tree_depth=",
+                   ctx.max_tree_depth_,
+                   " bootstrap=",
+                   ctx.bootstrap_,
+                   " splitter_mode=",
+                   ctx.splitter_mode_value_ == splitter_mode::best ? "best" : "random",
+                   " observations_per_tree_fraction=",
+                   desc.get_observations_per_tree_fraction(),
+                   " selected_rows_local=",
+                   ctx.selected_row_count_,
+                   " selected_rows_total=",
+                   ctx.selected_row_total_count_,
+                   " features_per_node=",
+                   ctx.selected_ftr_count_,
+                   " min_observations_in_leaf_node=",
+                   ctx.min_observations_in_leaf_node_,
+                   " total_bin_count=",
+                   ctx.total_bin_count_,
+                   " max_bin_count=",
+                   ctx.max_bin_count_among_ftrs_,
+                   " weighted=",
+                   ctx.is_weighted_,
+                   " oob=",
+                   ctx.oob_required_,
+                   " mdi=",
+                   ctx.mdi_required_,
+                   " mda=",
+                   ctx.mda_required_,
+                   " rank=",
+                   comm_.get_rank(),
+                   " rank_count=",
+                   comm_.get_rank_count(),
+                   " distr_mode=",
+                   ctx.distr_mode_,
+                   " local_trees_mode=",
+                   desc.get_local_trees_mode(),
+                   " seed=",
+                   ctx.seed_);
+
+    // Binned data on the host for the recount checks; left empty above 4 GiB.
+    std::vector<Bin> debug_data_host;
+    if (df_debug_checks()) {
+        if constexpr (std::is_same_v<Task, task::classification>) {
+            df_debug_check_range(response_host_.get_data(),
+                                 response_host_.get_count(),
+                                 Float(0),
+                                 Float(ctx.class_count_),
+                                 "train class labels");
+        }
+        const std::uint64_t data_byte_count =
+            sizeof(Bin) * std::uint64_t(ctx.row_count_) * std::uint64_t(ctx.column_count_);
+        if (data_byte_count <= (std::uint64_t(1) << 32)) {
+            debug_data_host = df_debug_to_host(queue_, full_data_nd_);
+        }
+        else {
+            df_debug_print("train binned data takes ",
+                           data_byte_count,
+                           " bytes: the recount checks are skipped");
+        }
+    }
 
     allocate_buffers(ctx);
+    DF_DEBUG_TRACE("train allocate_buffers done");
 
     result_t res;
 
@@ -1940,6 +2049,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         const std::int64_t values_per_rank = values_per_tree * ctx.tree_count_;
         de::check_mul_overflow(values_per_rank, comm_.get_rank() + 1);
         engine_gpu.skip_ahead(comm_.get_rank() * values_per_rank);
+        DF_DEBUG_TRACE("train engine skip_ahead done: values per rank=", values_per_rank);
     }
 
     sycl::event last_event;
@@ -1948,6 +2058,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         Index iter_tree_count = std::min(ctx.tree_count_ - iter, ctx.tree_in_block_);
 
         Index node_count = iter_tree_count; // num of potential nodes to split on current tree level
+        DF_DEBUG_TRACE("block=", iter, " begin: trees=", iter_tree_count);
         auto oob_row_count_list =
             pr::ndarray<Index, 1>::empty(queue_, { iter_tree_count + 1 }, alloc::device);
         pr::ndarray<Index, 1> oob_rows_list;
@@ -1985,16 +2096,34 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
             node_ptr[impl_const_t::ind_fid] = impl_const_t::bad_val_;
         }
         auto level_node_list_init_gpu = level_node_list_init_host.to_device(queue_);
+        DF_DEBUG_TRACE("block=",
+                       iter,
+                       " bootstrap draw begin: bootstrap=",
+                       ctx.bootstrap_,
+                       " rows per tree=",
+                       ctx.selected_row_total_count_);
         last_event = gen_initial_tree_order(ctx,
                                             engine_gpu,
                                             level_node_list_init_gpu,
                                             tree_order_lev_,
                                             iter,
                                             node_count);
+        df_debug_wait(last_event, "block=", iter, " bootstrap draw");
+        if (df_debug_checks()) {
+            df_debug_check_tree_order<impl_const_t>(
+                df_debug_to_host(queue_, tree_order_lev_),
+                df_debug_to_host(queue_, level_node_list_init_gpu),
+                node_count,
+                ctx.row_count_,
+                "block=",
+                iter,
+                " tree order after the bootstrap draw");
+        }
 
         auto node_vs_tree_map_list = node_vs_tree_map_list_host.to_device(queue_);
         level_node_lists.push_back(level_node_list_init_gpu);
 
+        DF_DEBUG_TRACE("block=", iter, " initial histogram begin");
         last_event = compute_initial_histogram(ctx,
                                                response_nd_,
                                                weights_nd_,
@@ -2004,8 +2133,10 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                                node_count,
                                                { last_event });
         last_event.wait_and_throw();
+        DF_DEBUG_TRACE("block=", iter, " initial histogram done");
 
         if (ctx.oob_required_) {
+            DF_DEBUG_TRACE("block=", iter, " oob row list begin");
             sycl::event event = train_service_kernels_.get_oob_row_list(
                 tree_order_lev_,
                 level_node_lists[0],
@@ -2015,9 +2146,20 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                 ctx.row_count_,
                 node_count); // oob_row_count_list and oob_rows_list are the output
             event.wait_and_throw();
+            DF_DEBUG_TRACE("block=", iter, " oob row list done");
+            if (df_debug_checks()) {
+                df_debug_check_device_range(queue_,
+                                            oob_rows_list,
+                                            Index(0),
+                                            ctx.row_count_,
+                                            "block=",
+                                            iter,
+                                            " oob row ids");
+            }
         }
 
         for (Index level = 0; node_count > 0; ++level) {
+            DF_DEBUG_TRACE("block=", iter, " level=", level, " begin: nodes=", node_count);
             auto node_list = level_node_lists[level];
             imp_data_t left_child_imp_data(queue_, ctx, node_count);
 
@@ -2031,6 +2173,18 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                 node_imp_decrease_list =
                     pr::ndarray<Float, 1>::empty(queue_, { node_count }, alloc::device);
             }
+            if (df_debug_checks()) {
+                df_debug_check_device_range(queue_,
+                                            selected_features_com,
+                                            Index(0),
+                                            ctx.column_count_,
+                                            "block=",
+                                            iter,
+                                            " level=",
+                                            level,
+                                            " selected feature ids");
+            }
+            DF_DEBUG_TRACE("block=", iter, " level=", level, " split search begin");
             last_event = compute_best_split(ctx,
                                             full_data_nd_,
                                             response_nd_,
@@ -2047,6 +2201,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                             node_count,
                                             { last_event, ftr_list_event, gen_bins_event });
             last_event.wait_and_throw();
+            DF_DEBUG_TRACE("block=", iter, " level=", level, " split search done");
 
             tree_level_record_t level_record(queue_,
                                              node_list,
@@ -2064,6 +2219,12 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                                                      ctx.column_count_,
                                                                      node_count,
                                                                      { last_event });
+                df_debug_wait(last_event,
+                              "block=",
+                              iter,
+                              " level=",
+                              level,
+                              " mdi variable importance update");
             }
 
             Index node_count_new;
@@ -2072,6 +2233,12 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                                                      node_count_new,
                                                                      { last_event });
             last_event.wait_and_throw();
+            DF_DEBUG_TRACE("block=",
+                           iter,
+                           " level=",
+                           level,
+                           " split node count done: split nodes=",
+                           node_count_new);
 
             if (node_count_new) {
                 //there are split nodes -> next level is required
@@ -2089,6 +2256,11 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                     pr::ndarray<Index, 1>::empty(queue_, { node_count_new }, alloc::device);
 
                 if (ctx.distr_mode_) {
+                    DF_DEBUG_TRACE("block=",
+                                   iter,
+                                   " level=",
+                                   level,
+                                   " left child local row count begin");
                     last_event =
                         train_service_kernels_.calculate_left_child_row_count_on_local_data(
                             ctx,
@@ -2099,8 +2271,36 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                             node_count,
                             { last_event });
                     last_event.wait_and_throw();
+                    DF_DEBUG_TRACE("block=",
+                                   iter,
+                                   " level=",
+                                   level,
+                                   " left child local row count done");
                 }
 
+                std::vector<Index> debug_node_list_host;
+                if (df_debug_checks()) {
+                    debug_node_list_host = df_debug_to_host(queue_, node_list);
+                    df_debug_check_split_nodes<impl_const_t>(
+                        debug_node_list_host,
+                        node_count,
+                        df_debug_to_host(queue_, tree_order_lev_),
+                        debug_data_host,
+                        ctx.row_count_,
+                        ctx.column_count_,
+                        ctx.distr_mode_,
+                        "block=",
+                        iter,
+                        " level=",
+                        level,
+                        " split nodes");
+                }
+                DF_DEBUG_TRACE("block=",
+                               iter,
+                               " level=",
+                               level,
+                               " node list update begin: new nodes=",
+                               node_count_new);
                 last_event = do_node_split(ctx,
                                            node_list,
                                            node_vs_tree_map_list,
@@ -2113,6 +2313,19 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                            node_count_new,
                                            { last_event });
                 last_event.wait_and_throw();
+                DF_DEBUG_TRACE("block=", iter, " level=", level, " node list update done");
+                if (df_debug_checks()) {
+                    df_debug_check_children<impl_const_t>(debug_node_list_host,
+                                                          node_count,
+                                                          df_debug_to_host(queue_, node_list_new),
+                                                          node_count_new,
+                                                          tree_order_lev_.get_count(),
+                                                          "block=",
+                                                          iter,
+                                                          " level=",
+                                                          level,
+                                                          " child nodes");
+                }
                 if (ctx.max_tree_depth_ > 0 && ctx.max_tree_depth_ == level) {
                     tree_level_record_t level_record(queue_,
                                                      node_list_new,
@@ -2128,6 +2341,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
 
                     node_vs_tree_map_list = node_vs_tree_map_list_new;
 
+                    DF_DEBUG_TRACE("block=", iter, " level=", level, " partition begin");
                     last_event =
                         train_service_kernels_.do_level_partition_by_groups(ctx,
                                                                             full_data_nd_,
@@ -2136,6 +2350,23 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                                                                             tree_order_lev_buf_,
                                                                             node_count,
                                                                             { last_event });
+                    df_debug_wait(last_event, "block=", iter, " level=", level, " partition");
+                    if (df_debug_checks()) {
+                        df_debug_check_partition<impl_const_t>(
+                            debug_node_list_host,
+                            node_count,
+                            df_debug_to_host(queue_, tree_order_lev_buf_),
+                            df_debug_to_host(queue_, tree_order_lev_),
+                            debug_data_host,
+                            ctx.row_count_,
+                            ctx.column_count_,
+                            ctx.distr_mode_,
+                            "block=",
+                            iter,
+                            " level=",
+                            level,
+                            " tree order after the partition");
+                    }
                 }
             }
             last_event.wait_and_throw();
@@ -2144,7 +2375,10 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
 
         last_event.wait_and_throw();
 
+        DF_DEBUG_TRACE("block=", iter, " add_tree_block begin: levels=", level_records.size());
         model_manager.add_tree_block(level_records, bin_borders_host_, iter_tree_count);
+        DF_DEBUG_TRACE("block=", iter, " add_tree_block done");
+        DF_DEBUG_TRACE("block=", iter, " compute_results begin: oob=", ctx.oob_required_);
 
         for (Index tree_idx = 0; tree_idx < iter_tree_count; ++tree_idx) {
             compute_results(ctx,
@@ -2163,6 +2397,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
                             { last_event })
                 .wait_and_throw();
         }
+        DF_DEBUG_TRACE("block=", iter, " done");
     }
 
     // Finalize results
@@ -2170,8 +2405,10 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         pr::ndarray<Float, 1> res_oob_err;
         pr::ndarray<Float, 1> res_oob_err_obs;
 
+        DF_DEBUG_TRACE("train finalize_oob_error begin");
         finalize_oob_error(ctx, response_host_, oob_per_obs_list_, res_oob_err, res_oob_err_obs)
             .wait_and_throw();
+        DF_DEBUG_TRACE("train finalize_oob_error done");
 
         if (ctx.oob_err_required_) {
             auto res_oob_err_host = res_oob_err.to_host(queue_);
@@ -2186,7 +2423,9 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
     }
 
     if (ctx.mdi_required_ || ctx.mda_required_) {
+        DF_DEBUG_TRACE("train finalize_var_imp begin");
         finalize_var_imp(ctx, res_var_imp_, var_imp_variance_host_).wait_and_throw();
+        DF_DEBUG_TRACE("train finalize_var_imp done");
         auto res_var_imp_host = res_var_imp_.to_host(queue_);
         res.set_var_importance(
             homogen_table::wrap(res_var_imp_host.flatten(), 1, ctx.column_count_));
@@ -2194,6 +2433,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
 
     if (!desc.get_local_trees_mode()) {
         res.set_model(model_manager.get_model());
+        DF_DEBUG_TRACE("train end: ", df_debug_check_summary(debug_failed_before));
         return res;
     }
     else {
@@ -2203,6 +2443,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         // Compute total number of trees
         std::int64_t local_tree_count = onedal_model.get_tree_count();
         std::int64_t total_tree_count = local_tree_count;
+        DF_DEBUG_TRACE("train allreduce total_tree_count begin: local trees=", local_tree_count);
         comm_.allreduce(total_tree_count).wait();
 
         // Serialize local models for communicator calls
@@ -2213,6 +2454,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         auto data_array = output_archive.to_array();
         std::int64_t send_size = output_archive.get_size();
         std::int64_t total_send_size = send_size;
+        DF_DEBUG_TRACE("train allreduce total_send_size begin: local bytes=", send_size);
         comm_.allreduce(total_send_size).wait();
 
         // Compute displacements for allgatherv call
@@ -2220,6 +2462,7 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         auto rank = comm_.get_rank();
         auto recv_counts = dal::array<std::int64_t>::zeros(rank_count);
         recv_counts.get_mutable_data()[rank] = send_size;
+        DF_DEBUG_TRACE("train allreduce recv_counts begin");
         comm_.allreduce(recv_counts, spmd::reduce_op::sum).wait();
         auto displs = array<std::int64_t>::zeros(rank_count);
         auto displs_ptr = displs.get_mutable_data();
@@ -2233,8 +2476,10 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
         auto arr_total = oneapi::dal::array<byte_t>::empty(total_send_size);
         {
             ONEDAL_PROFILER_TASK(allgather_model_data);
+            DF_DEBUG_TRACE("train allgatherv model data begin: total bytes=", total_send_size);
             comm_.allgatherv(data_array, arr_total, recv_counts.get_data(), displs.get_data())
                 .wait();
+            DF_DEBUG_TRACE("train allgatherv model data done");
         }
 
         // Deserialize global models array into a vector of models
@@ -2259,8 +2504,16 @@ train_result<Task> train_kernel_hist_impl<Float, Bin, Index, Task>::operator()(
             model_manager_global.copy_trees(onedal_models[i]);
         }
 
+        DF_DEBUG_TRACE("train end: merged trees=",
+                       total_tree_count,
+                       ", ",
+                       df_debug_check_summary(debug_failed_before));
         return res.set_model(model_manager_global.get_model());
     }
+}
+catch (const std::exception& e) {
+    DF_DEBUG_TRACE("train THREW: ", e.what());
+    throw;
 }
 
 #define INSTANTIATE(F, B, I, T) template class train_kernel_hist_impl<F, B, I, T>;

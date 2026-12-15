@@ -24,6 +24,7 @@
 
 #include "oneapi/dal/algo/decision_forest/backend/gpu/train_splitter_impl.hpp"
 #include "oneapi/dal/algo/decision_forest/backend/gpu/train_splitter_helpers.hpp"
+#include "oneapi/dal/algo/decision_forest/backend/gpu/df_debug.hpp"
 
 namespace oneapi::dal::decision_forest::backend {
 
@@ -138,6 +139,35 @@ sycl::event train_splitter_impl<Float, Bin, Index, Task>::random_split(
 
     std::size_t local_buf_byte_size = local_size * sizeof(Float) + hist_size * sizeof(hist_type_t);
     ONEDAL_ASSERT(device_has_enough_local_mem(queue, local_buf_byte_size));
+
+    DF_DEBUG_TRACE("random_split: nodes=",
+                   node_count,
+                   " features per node=",
+                   selected_ftr_count,
+                   " work-group size=",
+                   local_size);
+    if (df_debug_checks()) {
+        // The kernel reads one row per work item, so a larger node is only partly counted.
+        const auto node_list_host = df_debug_to_host(queue, node_list);
+        std::int64_t large_node_count = 0;
+        Index max_row_count = 0;
+        for (Index node = 0; node < node_count; ++node) {
+            const Index node_row_count =
+                node_list_host[node * impl_const_t::node_prop_count_ + impl_const_t::ind_lrc];
+            large_node_count += node_row_count > local_size;
+            max_row_count = std::max(max_row_count, node_row_count);
+        }
+        if (large_node_count > 0) {
+            df_debug_print("WARNING random_split: ",
+                           large_node_count,
+                           " of ",
+                           node_count,
+                           " nodes have more rows than the work-group size ",
+                           local_size,
+                           ", max node rows=",
+                           max_row_count);
+        }
+    }
 
     const auto nd_range =
         bk::make_multiple_nd_range_2d({ local_size, node_in_block_count }, { local_size, 1 });
@@ -585,6 +615,19 @@ sycl::event train_splitter_impl<Float, Bin, Index, Task>::best_split(
         node_batch_size = std::max<Index>(1, static_cast<Index>(max_items_per_batch));
     }
 
+    DF_DEBUG_TRACE("best_split: nodes=",
+                   node_count,
+                   " features per node=",
+                   ftr_count,
+                   " max bins=",
+                   bin_count,
+                   " bin block=",
+                   bin_block,
+                   " work-group size=",
+                   local_size,
+                   " nodes per kernel=",
+                   node_batch_size);
+
     const auto best_ftr_splits =
         pr::ndarray<split_scalar_t, 1>::empty(queue, { node_count * ftr_count }, alloc::device);
     const auto splits_ptr = best_ftr_splits.get_mutable_data();
@@ -768,6 +811,8 @@ sycl::event train_splitter_impl<Float, Bin, Index, Task>::best_split(
         });
     }
 
+    df_debug_wait(last_event, "best_split histogram kernels");
+
     // Merging kernel: selects best split among all features.
     const auto merge_range =
         bk::make_multiple_nd_range_2d({ node_count, local_size }, { 1, local_size });
@@ -850,6 +895,7 @@ sycl::event train_splitter_impl<Float, Bin, Index, Task>::best_split(
         });
     });
 
+    df_debug_wait(last_event, "best_split merge kernel");
     last_event.wait_and_throw();
     return last_event;
 }

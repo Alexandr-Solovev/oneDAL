@@ -20,6 +20,7 @@
 #include "oneapi/dal/table/row_accessor.hpp"
 #include "oneapi/dal/backend/memory.hpp"
 #include "oneapi/dal/detail/profiler.hpp"
+#include "oneapi/dal/algo/decision_forest/backend/gpu/df_debug.hpp"
 #include <string>
 
 #ifdef ONEDAL_DATA_PARALLEL
@@ -36,7 +37,12 @@ inline sycl::event sort_inplace(sycl::queue& queue_,
                                 const bk::event_vector& deps = {}) {
     ONEDAL_ASSERT(src.get_count() > 0);
     auto src_ind = pr::ndarray<Index, 1>::empty(queue_, { src.get_count() });
-    return pr::radix_sort_indices_inplace_dpl<Float, Index>(queue_, src, src_ind, deps);
+    auto event = pr::radix_sort_indices_inplace_dpl<Float, Index>(queue_, src, src_ind, deps);
+    df_debug_wait(event, "binning sort of the merged bin borders");
+    if (df_debug_checks()) {
+        df_debug_print("binning sort awaited before its index buffer is freed");
+    }
+    return event;
 }
 
 template <typename Float, typename Bin, typename Index>
@@ -185,6 +191,13 @@ indexed_features<Float, Bin, Index>::gather_bin_borders(const pr::ndarray<Float,
         ONEDAL_ASSERT(offset > 0); // max_bins = min(max_bins_, row_count_) => offset > 0
         bin_offsets[i] = offset - 1;
     }
+    if (df_debug_checks()) {
+        df_debug_check_range(bin_offsets,
+                             std::int64_t(max_bins),
+                             Index(0),
+                             row_count,
+                             "binning bin border positions in the sorted values");
+    }
 
     bin_offsets_nd_ = bin_offsets_nd_host.to_device(queue_);
 
@@ -205,6 +218,10 @@ indexed_features<Float, Bin, Index>::gather_bin_borders(const pr::ndarray<Float,
             bin_borders_ptr[bin_count] = bin_borders_ptr[i];
             bin_count++;
         }
+    }
+
+    if (df_debug_checks()) {
+        df_debug_check_sorted(bin_borders_ptr, std::int64_t(bin_count), "binning bin borders");
     }
 
     bin_borders_nd_device = bin_borders_nd_host.slice(0, bin_count).to_device(queue_);
@@ -228,6 +245,7 @@ indexed_features<Float, Bin, Index>::gather_bin_borders_distr(
     pr::ndarray<Float, 1> bin_borders_nd_device;
     Index bin_count = 0;
 
+    DF_DEBUG_TRACE("binning distributed bin borders begin: local rows=", row_count);
     // gather local bins
     auto [local_bin_borders_nd_device, local_bin_count, event] =
         gather_bin_borders(values_nd, row_count, deps);
@@ -242,12 +260,14 @@ indexed_features<Float, Bin, Index>::gather_bin_borders_distr(
     std::int64_t lbc_64 = static_cast<std::int64_t>(local_bin_count);
     {
         ONEDAL_PROFILER_TASK(allgather_lbc_64);
+        DF_DEBUG_TRACE("binning allgather local bin count begin: local bins=", lbc_64);
         comm_.allgather(lbc_64, com_bin_count_arr.flatten()).wait();
     }
 
     com_bin_count = local_bin_count;
     {
         ONEDAL_PROFILER_TASK(allreduce_com_bin_count);
+        DF_DEBUG_TRACE("binning allreduce bin count begin");
         comm_.allreduce(com_bin_count).wait();
     }
 
@@ -265,6 +285,7 @@ indexed_features<Float, Bin, Index>::gather_bin_borders_distr(
 
     {
         ONEDAL_PROFILER_TASK(allgather_com_bin_borders, queue_);
+        DF_DEBUG_TRACE("binning allgatherv bin borders begin: bins of all ranks=", com_bin_count);
         comm_
             .allgatherv(local_bin_borders_nd_device.flatten(queue_),
                         com_bin_brd.flatten(queue_),
@@ -274,9 +295,17 @@ indexed_features<Float, Bin, Index>::gather_bin_borders_distr(
     }
 
     if (comm_.is_root_rank()) {
+        DF_DEBUG_TRACE("binning sort of the merged bin borders begin: count=", com_bin_count);
         last_event = sort_inplace<Float, Index>(queue_, com_bin_brd, { last_event });
+        if (df_debug_checks()) {
+            const auto com_bin_brd_host = df_debug_to_host(queue_, com_bin_brd);
+            df_debug_check_sorted(com_bin_brd_host.data(),
+                                  std::int64_t(com_bin_count),
+                                  "binning sorted merged bin borders");
+        }
 
         // filter out fin bin set
+        DF_DEBUG_TRACE("binning merged bin borders selection begin");
         auto [fin_borders_nd_device_temp, fin_bin_count_temp, event] =
             gather_bin_borders(com_bin_brd, com_bin_count);
         event.wait_and_throw();
@@ -287,6 +316,7 @@ indexed_features<Float, Bin, Index>::gather_bin_borders_distr(
 
     {
         ONEDAL_PROFILER_TASK(bcast_bin_count);
+        DF_DEBUG_TRACE("binning bcast bin count begin");
         comm_.bcast(bin_count).wait();
     }
 
@@ -297,8 +327,10 @@ indexed_features<Float, Bin, Index>::gather_bin_borders_distr(
 
     {
         ONEDAL_PROFILER_TASK(bcast_bin_borders, queue_);
+        DF_DEBUG_TRACE("binning bcast bin borders begin: bins=", bin_count);
         comm_.bcast(queue_, bin_borders_nd_device.get_mutable_data(), bin_count).wait();
     }
+    DF_DEBUG_TRACE("binning distributed bin borders done: bins=", bin_count);
 
     return std::make_tuple(bin_borders_nd_device, bin_count, last_event);
 }
@@ -329,6 +361,40 @@ sycl::event indexed_features<Float, Bin, Index>::compute_bins(
                                         ? max_local_block_count_
                                         : (row_count_ / local_size) + bool(row_count_ % local_size);
 
+    if (df_debug_checks()) {
+        const auto values_host = df_debug_to_host(queue_, values_nd);
+        const auto borders_host = df_debug_to_host(queue_, bin_borders_nd_device);
+        df_debug_check_sorted(values_host.data(),
+                              std::int64_t(row_count_),
+                              "binning column=",
+                              entry_idx,
+                              " sorted values");
+        df_debug_check_device_range(queue_,
+                                    indices_nd,
+                                    Index(0),
+                                    row_count_,
+                                    "binning column=",
+                                    entry_idx,
+                                    " sorted row ids");
+        df_debug_check_sorted(borders_host.data(),
+                              std::int64_t(bin_count),
+                              "binning column=",
+                              entry_idx,
+                              " bin borders");
+        // The bin search of fill_bin_map stops only at a border that is not below the value.
+        if (row_count_ > 0 &&
+            (bin_count <= 0 || !(values_host[row_count_ - 1] <= borders_host[bin_count - 1]))) {
+            df_debug_fail("binning column=",
+                          entry_idx,
+                          " last bin border is below the largest value: bins=",
+                          bin_count,
+                          " largest value=",
+                          values_host[row_count_ - 1],
+                          " last border=",
+                          bin_count > 0 ? borders_host[bin_count - 1] : Float(0));
+        }
+    }
+    DF_DEBUG_TRACE("binning column=", entry_idx, " fill_bin_map begin: bins=", bin_count);
     last_event = fill_bin_map(values_nd,
                               indices_nd,
                               bin_borders_nd_device,
@@ -337,6 +403,15 @@ sycl::event indexed_features<Float, Bin, Index>::compute_bins(
                               local_size,
                               local_block_count,
                               { last_event });
+    if (df_debug_checks()) {
+        df_debug_check_device_range(queue_,
+                                    bins_nd,
+                                    std::int64_t(0),
+                                    std::int64_t(bin_count),
+                                    "binning column=",
+                                    entry_idx,
+                                    " bins");
+    }
 
     entry.bin_count_ = bin_count;
     entry.bin_borders_nd_ = bin_borders_nd_device;
@@ -430,18 +505,41 @@ sycl::event indexed_features<Float, Bin, Index>::operator()(const table& tbl,
             pr::ndarray<Bin, 1>::empty(queue_, { row_count_ }, sycl::usm::alloc::device);
     }
 
+    DF_DEBUG_TRACE("binning begin: rows=",
+                   row_count_,
+                   " columns=",
+                   column_count_,
+                   " max_bins=",
+                   max_bins_,
+                   " rank_count=",
+                   comm_.get_rank_count());
+
+    // Passed per-column checks are summed up in the `done` line of the column.
+    const df_debug_quiet_scope quiet_scope;
+
     sycl::event last_event;
     for (Index i = 0; i < column_count_; i++) {
+        const std::int64_t failed_before = df_debug_thread_state().failed_check_count;
+        DF_DEBUG_TRACE("binning column=", i, " begin");
         last_event = extract_column(data_nd_, values_nd, indices_nd, i, { last_event });
+        df_debug_wait(last_event, "binning column=", i, " extract_column");
         last_event = pr::radix_sort_indices_inplace_dpl<Float, Index>(queue_,
                                                                       values_nd,
                                                                       indices_nd,
                                                                       { last_event });
+        df_debug_wait(last_event, "binning column=", i, " sort");
         last_event =
             compute_bins(values_nd, indices_nd, column_bin_vec_[i], entries_[i], i, { last_event });
+        DF_DEBUG_TRACE("binning column=",
+                       i,
+                       " done: bins=",
+                       entries_[i].bin_count_,
+                       ", ",
+                       df_debug_check_summary(failed_before));
     }
 
     last_event.wait_and_throw();
+    DF_DEBUG_TRACE("binning columns done, store_column begin");
 
     auto bin_offsets_nd_host = pr::ndarray<Index, 1>::empty({ column_count_ + 1 });
     auto bin_offsets = bin_offsets_nd_host.get_mutable_data();
@@ -460,6 +558,7 @@ sycl::event indexed_features<Float, Bin, Index>::operator()(const table& tbl,
     total_bins_ = total;
 
     bin_offsets_nd_ = bin_offsets_nd_host.to_device(queue_);
+    DF_DEBUG_TRACE("binning done: total bins=", total_bins_);
 
     return last_event;
 }

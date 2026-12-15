@@ -19,6 +19,7 @@
 #include "oneapi/dal/detail/profiler.hpp"
 
 #include "oneapi/dal/algo/decision_forest/backend/gpu/infer_kernel_impl.hpp"
+#include "oneapi/dal/algo/decision_forest/backend/gpu/df_debug.hpp"
 
 namespace oneapi::dal::decision_forest::backend {
 
@@ -465,12 +466,64 @@ infer_kernel_impl<Float, Index, Task>::determine_winner(const infer_context_t& c
 template <typename Float, typename Index, typename Task>
 infer_result<Task> infer_kernel_impl<Float, Index, Task>::operator()(const descriptor_t& desc,
                                                                      const model_t& model,
-                                                                     const table& data) {
+                                                                     const table& data) try {
+    df_debug_set_rank(comm_.get_rank(), comm_.get_rank_count());
+    const std::int64_t debug_failed_before = df_debug_thread_state().failed_check_count;
+    DF_DEBUG_TRACE("infer begin: task=",
+                   std::is_same_v<Task, task::classification> ? "classification" : "regression",
+                   " float=",
+                   sizeof(Float) == sizeof(float) ? "float" : "double",
+                   " rows=",
+                   data.get_row_count(),
+                   " columns=",
+                   data.get_column_count(),
+                   " trees=",
+                   model.get_tree_count(),
+                   " rank_count=",
+                   comm_.get_rank_count(),
+                   " device=",
+                   queue_.get_device().get_info<sycl::info::device::name>(),
+                   " debug_level=",
+                   df_debug_level());
     validate_input(desc, model, data);
 
     infer_context_t ctx;
     init_params(ctx, desc, model, data);
+    DF_DEBUG_TRACE("infer model copy to the device begin");
     model_manager_t model_mng(queue_, ctx, model);
+    bool debug_weighted_voting = false;
+    if constexpr (std::is_same_v<Task, task::classification>) {
+        debug_weighted_voting = voting_mode::weighted == ctx.voting_mode;
+    }
+    DF_DEBUG_TRACE("infer params: rows=",
+                   ctx.row_count,
+                   " columns=",
+                   ctx.column_count,
+                   " class_count=",
+                   ctx.class_count,
+                   " tree_count=",
+                   ctx.tree_count,
+                   " max_tree_size=",
+                   model_mng.get_max_tree_size(),
+                   " tree_in_group_count=",
+                   ctx.tree_in_group_count,
+                   " row_block_count=",
+                   ctx.row_block_count,
+                   " weighted_voting=",
+                   debug_weighted_voting,
+                   " class_probabilities_in_model=",
+                   model_mng.is_weighted_available());
+    if (df_debug_checks()) {
+        const auto model_data = model_mng.get_serialized_data();
+        df_debug_check_model(df_debug_to_host(queue_, std::get<0>(model_data)),
+                             df_debug_to_host(queue_, std::get<1>(model_data)),
+                             ctx.tree_count,
+                             model_mng.get_max_tree_size(),
+                             ctx.column_count,
+                             ctx.class_count,
+                             impl_const_t::leaf_mark,
+                             "infer model");
+    }
 
     result_t res;
 
@@ -482,34 +535,55 @@ infer_result<Task> infer_kernel_impl<Float, Index, Task>::operator()(const descr
 
     if constexpr (std::is_same_v<Task, task::classification>) {
         if (voting_mode::weighted == ctx.voting_mode && model_mng.is_weighted_available()) {
+            DF_DEBUG_TRACE("infer predict_by_tree_group_weighted begin");
             std::tie(tree_group_response_list, predict_event) =
                 predict_by_tree_group_weighted(ctx, data_nd, model_mng);
+            df_debug_wait(predict_event, "infer predict_by_tree_group_weighted");
             std::tie(response_list, predict_event) =
                 reduce_tree_group_response(ctx, tree_group_response_list, { predict_event });
+            df_debug_wait(predict_event, "infer reduce_tree_group_response");
         }
         else {
+            DF_DEBUG_TRACE("infer predict_by_tree_group begin");
             std::tie(tree_group_response_list, predict_event) =
                 predict_by_tree_group(ctx, data_nd, model_mng);
+            df_debug_wait(predict_event, "infer predict_by_tree_group");
             std::tie(response_list, predict_event) =
                 reduce_tree_group_response(ctx, tree_group_response_list, { predict_event });
+            df_debug_wait(predict_event, "infer reduce_tree_group_response");
         }
     }
     else {
+        DF_DEBUG_TRACE("infer predict_by_tree_group begin");
         std::tie(tree_group_response_list, predict_event) =
             predict_by_tree_group(ctx, data_nd, model_mng);
+        df_debug_wait(predict_event, "infer predict_by_tree_group");
         std::tie(response_list, predict_event) =
             reduce_tree_group_response(ctx, tree_group_response_list, { predict_event });
+        df_debug_wait(predict_event, "infer reduce_tree_group_response");
     }
 
     if constexpr (std::is_same_v<Task, task::classification>) {
+        const bool responses_required =
+            check_mask_flag(desc.get_infer_mode(), infer_mode::class_responses);
+        const bool probabilities_required =
+            check_mask_flag(desc.get_infer_mode(), infer_mode::class_probabilities);
+        DF_DEBUG_TRACE("infer determine_winner begin: class_responses=",
+                       responses_required,
+                       " class_probabilities=",
+                       probabilities_required);
         auto [response, winner_event] = determine_winner(ctx, response_list, { predict_event });
+        df_debug_wait(winner_event, "infer determine_winner");
+        if (df_debug_checks()) {
+            df_debug_print("infer determine_winner awaited before its winner buffer can be freed");
+        }
 
-        if (check_mask_flag(desc.get_infer_mode(), infer_mode::class_responses)) {
+        if (responses_required) {
             res.set_responses(
                 homogen_table::wrap(response.flatten(queue_, { winner_event }), ctx.row_count, 1));
         }
 
-        if (check_mask_flag(desc.get_infer_mode(), infer_mode::class_probabilities)) {
+        if (probabilities_required) {
             res.set_probabilities(
                 homogen_table::wrap(response_list.flatten(queue_, { predict_event }),
                                     ctx.row_count,
@@ -521,12 +595,19 @@ infer_result<Task> infer_kernel_impl<Float, Index, Task>::operator()(const descr
                                               ctx.row_count,
                                               1));
     }
+    DF_DEBUG_TRACE("infer results copied to the host");
 
     if (comm_.get_rank_count() > 1) {
+        DF_DEBUG_TRACE("infer wait_for_exception_handling begin");
         comm_.wait_for_exception_handling();
     }
 
+    DF_DEBUG_TRACE("infer end: ", df_debug_check_summary(debug_failed_before));
     return res;
+}
+catch (const std::exception& e) {
+    DF_DEBUG_TRACE("infer THREW: ", e.what());
+    throw;
 }
 
 #define INSTANTIATE(F, I, T) template class infer_kernel_impl<F, I, T>;
