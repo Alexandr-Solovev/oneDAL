@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "oneapi/dal/algo/dbscan/backend/neighborhood_metric.hpp"
 #include "oneapi/dal/backend/common.hpp"
 #include "oneapi/dal/backend/primitives/ndarray.hpp"
 
@@ -25,19 +26,6 @@ namespace oneapi::dal::dbscan::backend {
 
 namespace bk = dal::backend;
 namespace pr = dal::backend::primitives;
-
-/// How the neighborhood kernels accumulate a distance. Each form is monotone in the distance, so
-/// `epsilon` is mapped into it once. Cosine runs on unit rows as the negated dot product, so
-/// `1 - dot <= epsilon` becomes `-dot <= epsilon - 1`.
-enum class distance_kind { squared_l2, l1, lp, linf, neg_dot };
-
-/// The distance of the neighborhood search and `epsilon` in its accumulated form.
-template <typename Float>
-struct neighborhood_metric {
-    distance_kind kind;
-    Float degree;
-    Float threshold;
-};
 
 template <typename Float>
 struct kernels_fp {

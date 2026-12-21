@@ -49,20 +49,6 @@ inline std::int64_t get_recommended_min_width(const sycl::queue& queue,
     return 4;
 }
 
-/// Call `body` with `kind` as an `std::integral_constant`, so the kernels branch on it at
-/// compile time.
-template <typename Body>
-inline auto dispatch_distance_kind(distance_kind kind, Body&& body) {
-    using k = distance_kind;
-    switch (kind) {
-        case k::squared_l2: return body(std::integral_constant<k, k::squared_l2>{});
-        case k::l1: return body(std::integral_constant<k, k::l1>{});
-        case k::lp: return body(std::integral_constant<k, k::lp>{});
-        case k::linf: return body(std::integral_constant<k, k::linf>{});
-        default: return body(std::integral_constant<k, k::neg_dot>{});
-    }
-}
-
 /// Add the term of one column to the accumulated distance `acc`.
 template <distance_kind Kind, typename Float>
 inline Float accumulate_distance(Float degree, Float acc, Float a, Float b) {

@@ -42,23 +42,6 @@ using descriptor_t = detail::descriptor_base<task::clustering>;
 using result_t = compute_result<task::clustering>;
 using input_t = compute_input<task::clustering>;
 
-/// Map the descriptor's metric and `epsilon` to the form the neighborhood kernels compare.
-template <typename Float>
-static neighborhood_metric<Float> make_neighborhood_metric(const descriptor_t& desc) {
-    const double eps = desc.get_epsilon();
-    const double degree = desc.get_degree();
-    switch (desc.get_metric()) {
-        case distance_metric::euclidean:
-            return { distance_kind::squared_l2, Float(2), static_cast<Float>(eps * eps) };
-        case distance_metric::manhattan: return { distance_kind::l1, Float(1), Float(eps) };
-        case distance_metric::minkowski:
-            return { distance_kind::lp, Float(degree), static_cast<Float>(std::pow(eps, degree)) };
-        case distance_metric::chebyshev: return { distance_kind::linf, Float(1), Float(eps) };
-        case distance_metric::cosine: return { distance_kind::neg_dot, Float(1), Float(eps - 1) };
-    }
-    throw invalid_argument(dal::detail::error_messages::unknown_distance_type());
-}
-
 /// Scale every row to unit L2 norm; zero rows stay zero, so their cosine distance to any other
 /// row is 1, as in scikit-learn.
 template <typename Float>

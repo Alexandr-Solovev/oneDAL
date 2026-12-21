@@ -170,7 +170,6 @@ using dbscan_types = COMBINE_TYPES((float, double), (dbscan::method::brute_force
 
 TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan degenerated test", "[dbscan][spmd]", dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -193,7 +192,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan degenerated test", "[dbscan][spmd
 
 TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan boundary test", "[dbscan][spmd]", dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     this->set_rank_count(2);
     using float_t = std::tuple_element_t<0, TestType>;
@@ -221,7 +219,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan boundary test", "[dbscan][spmd]",
 
 TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan weight test #1", "[dbscan][spmd]", dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -259,7 +256,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan weight test #1", "[dbscan][spmd]"
 
 TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan weight test #2", "[dbscan][spmd]", dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -300,7 +296,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -322,7 +317,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -344,7 +338,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -366,7 +359,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
 
     using float_t = std::tuple_element_t<0, TestType>;
 
@@ -388,7 +380,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     const auto x = gold_dataset::get_data().get_table(this->get_homogen_table_id());
     const auto weights = gold_dataset::get_weights().get_table(this->get_homogen_table_id());
     double epsilon = gold_dataset::get_epsilon();
@@ -404,7 +395,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     const auto x = gold_dataset::get_data().get_table(this->get_homogen_table_id());
 
     double epsilon = gold_dataset::get_epsilon();
@@ -420,7 +410,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][spmd]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     using float_t = std::tuple_element_t<0, TestType>;
     const auto x = gold_dataset::get_data().get_table(this->get_homogen_table_id());
 
@@ -438,7 +427,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][nightly][spmd][external-dataset]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     using float_t = std::tuple_element_t<0, TestType>;
 
     const te::dataframe data =
@@ -458,7 +446,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][nightly][spmd][external-dataset]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     using float_t = std::tuple_element_t<0, TestType>;
 
     const te::dataframe data = GENERATE_DATAFRAME(
@@ -477,7 +464,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
                      "[dbscan][nightly][spmd][external-dataset]",
                      dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     using float_t = std::tuple_element_t<0, TestType>;
 
     const te::dataframe data = GENERATE_DATAFRAME(
@@ -493,7 +479,6 @@ TEMPLATE_LIST_TEST_M(dbscan_spmd_test,
 
 TEMPLATE_LIST_TEST_M(dbscan_spmd_test, "dbscan metrics in spmd", "[dbscan][spmd]", dbscan_types) {
     SKIP_IF(this->not_float64_friendly());
-    SKIP_IF(this->get_policy().is_cpu());
     using float_t = std::tuple_element_t<0, TestType>;
     using method_t = std::tuple_element_t<1, TestType>;
 
