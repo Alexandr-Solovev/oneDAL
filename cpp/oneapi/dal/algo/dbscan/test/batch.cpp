@@ -52,6 +52,30 @@ TEMPLATE_LIST_TEST_M(dbscan_batch_test,
 }
 
 TEMPLATE_LIST_TEST_M(dbscan_batch_test,
+                     "dbscan core flags without core indices",
+                     "[dbscan][batch]",
+                     dbscan_types) {
+    SKIP_IF(this->not_float64_friendly());
+    using float_t = std::tuple_element_t<0, TestType>;
+    using method_t = std::tuple_element_t<1, TestType>;
+
+    constexpr float_t data[] = { 0.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0 };
+    const auto x = homogen_table::wrap(data, 7, 1);
+
+    const auto dbscan_desc = dbscan::descriptor<float_t, method_t>(1.0, 2).set_result_options(
+        result_options::core_flags);
+    const auto result = this->compute(dbscan_desc, x);
+
+    const std::int32_t ref_core_flags[] = { 0, 1, 1, 1, 0, 0, 0 };
+    const auto core_flags = row_accessor<const std::int32_t>(result.get_core_flags()).pull();
+    REQUIRE(core_flags.get_count() == 7);
+    for (std::int64_t i = 0; i < 7; i++) {
+        CAPTURE(i);
+        REQUIRE(core_flags[i] == ref_core_flags[i]);
+    }
+}
+
+TEMPLATE_LIST_TEST_M(dbscan_batch_test,
                      "dbscan degenerated test",
                      "[dbscan][batch]",
                      dbscan_types) {

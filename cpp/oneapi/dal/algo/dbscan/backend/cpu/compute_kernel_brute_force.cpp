@@ -77,11 +77,10 @@ static result_t call_daal_kernel(const context_cpu& ctx,
 
     daal_dbscan::Parameter par(epsilon, dal::detail::integral_cast<std::size_t>(min_observations));
     par.memorySavingMode = desc.get_mem_save_mode();
-    if (desc.get_result_options().test(result_options::core_observation_indices)) {
+    // The core flags are filled from the core indices.
+    if (desc.get_result_options().test(result_options::core_observation_indices) ||
+        desc.get_result_options().test(result_options::core_flags)) {
         par.resultsToCompute = daal_dbscan::computeCoreIndices;
-    }
-    else if (desc.get_result_options().test(result_options::core_observations)) {
-        par.resultsToCompute = daal_dbscan::computeCoreObservations;
     }
     if (desc.get_result_options().test(result_options::core_observations)) {
         par.resultsToCompute |= daal_dbscan::computeCoreObservations;
